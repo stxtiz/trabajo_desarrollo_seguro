@@ -1,9 +1,10 @@
 name: 1. Ambiente Desarrollo - Validacion y GitFlow hacia QA
 
+# Promoción automática desactivada en GitHub Actions:
+# Ahora Jenkins (Jenkinsfile) valida tests, build, auditoría OWASP + MITRE CVE/CWE
+# y solicita aprobación por correo antes de promover cambios a la rama qa.
+# Se conserva workflow_dispatch únicamente como respaldo manual de emergencia.
 on:
-  push:
-    branches:
-      - desarrollo
   workflow_dispatch:
 
 permissions:
