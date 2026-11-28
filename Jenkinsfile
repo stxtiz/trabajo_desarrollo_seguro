@@ -25,7 +25,7 @@ pipeline {
 
     environment {
         // Cambia este correo por el tuyo o define QA_APPROVER_EMAIL en Global Properties de Jenkins
-        DEFAULT_APPROVER_EMAIL = 'tu.correo.revisor@gmail.com'
+        DEFAULT_APPROVER_EMAIL = 'basty46@gmail.com'
         GITHUB_REPO            = 'https://github.com/stxtiz/trabajo_desarrollo_seguro'
         PNPM_STORE_DIR         = '/var/lib/jenkins/.pnpm-store'
         ODC_DATA_DIR           = '/var/lib/jenkins/odc-data'
