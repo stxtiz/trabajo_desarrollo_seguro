@@ -1,20 +1,18 @@
 // =============================================================================
-// PIPELINE CI/CD + DEVSECOPS (SAST + OWASP/MITRE + APROBACIÓN + DESPLIEGUE AWS)
-// Proyecto: Carta Digital — PNK Security (v3.0) | Rama: desarrollo -> qa -> AWS
+// PIPELINE CI/CD + DEVSECOPS (SAST + OWASP/MITRE + APROBACIÓN -> RAMA QA)
+// Proyecto: Carta Digital — PNK Security (v3.0) | Rama: desarrollo -> qa
 // =============================================================================
 // Credenciales requeridas en Jenkins (Manage Jenkins -> Credentials):
 //   1. github-pat-pnk  (Username with password) -> Usuario GitHub + PAT (Contents R/W)
 //   2. nvd-api-key     (Secret text) -> API Key gratuita de NVD
-//   3. aws-ec2-ssh-key (SSH Username with private key o Secret file .pem) -> Acceso SSH a EC2 destino (SIN AWS CLI en Jenkins)
+//   (Jenkins no requiere AWS CLI ni SSH: el despliegue SSH a producción se ejecuta
+//    en GitHub Actions al promover qa -> produccion mediante scripts/deploy.sh)
 //
 // Herramienta requerida (Manage Jenkins -> Tools -> Dependency-Check):
 //   - Name: OWASP-DC (Install automatically from github.com)
 //
 // Variables globales opcionales (Manage Jenkins -> System -> Global properties):
 //   - QA_APPROVER_EMAIL -> Correo destinatario de aprobaciones
-//   - DEPLOY_HOSTS      -> IP(s) de las EC2 destino separadas por coma (ej. 3.80.10.20,54.120.30.40)
-//   - PUBLIC_APP_URL    -> URL HTTPS de Cloudflare (ej. https://carta-digital.basty46.workers.dev)
-//   - ALB_HEALTH_URL    -> URL opcional del ALB (ej. http://pnk-carta-digital-alb-xxx.us-east-1.elb.amazonaws.com)
 //
 // Umbral de bloqueo automático (Quality Gate):
 //   1. Tests ASVS 5.0.0 JUnit: 0 fallos permitidos
@@ -31,24 +29,6 @@ pipeline {
         disableConcurrentBuilds()
         timestamps()
         timeout(time: 24, unit: 'HOURS')
-    }
-
-    parameters {
-        booleanParam(
-            name: 'EJECUTAR_DESPLIEGUE_AWS',
-            defaultValue: true,
-            description: 'Invocar scripts/deploy.sh <ambiente> <version> por SSH (sin AWS CLI) tras aprobar'
-        )
-        string(
-            name: 'DEPLOY_HOSTS',
-            defaultValue: '',
-            description: 'IP(s) de las EC2 destino separadas por coma (opcional si ya existe DEPLOY_HOSTS en Global Properties)'
-        )
-        string(
-            name: 'PUBLIC_APP_URL',
-            defaultValue: '',
-            description: 'URL pública HTTPS en Cloudflare para verificar versión post-despliegue (opcional si existe en Global Properties)'
-        )
     }
 
     environment {
@@ -355,66 +335,17 @@ pipeline {
                         fi
                     '''
                 }
-            }
-        }
-
-        stage('7. Despliegue Remoto por SSH y Verificación de Versión') {
-            when {
-                expression { return params.EJECUTAR_DESPLIEGUE_AWS == true }
-            }
-            steps {
                 script {
-                    def targetHosts     = (params.DEPLOY_HOSTS ?: env.DEPLOY_HOSTS ?: '').trim()
-                    def targetPublicUrl = (params.PUBLIC_APP_URL ?: env.PUBLIC_APP_URL ?: '').trim()
-                    def targetAlbUrl    = (env.ALB_HEALTH_URL ?: '').trim()
-                    try {
-                        def runDeployScript = {
-                            withEnv([
-                                "DEPLOY_HOSTS=${targetHosts}",
-                                "PUBLIC_APP_URL=${targetPublicUrl}",
-                                "ALB_HEALTH_URL=${targetAlbUrl}"
-                            ]) {
-                                sh '''
-                                    set -e
-                                    chmod +x scripts/deploy.sh
-                                    ./scripts/deploy.sh qa "${COMMIT_SHORT}"
-                                '''
-                            }
-                        }
-
-                        // Acepta credencial SSH Username with private key o Secret file (.pem), sin requerir AWS CLI
-                        def usedSshCred = false
-                        try {
-                            withCredentials([sshUserPrivateKey(credentialsId: 'aws-ec2-ssh-key', keyFileVariable: 'SSH_KEY_FILE', usernameVariable: 'DEPLOY_USER')]) {
-                                usedSshCred = true
-                                runDeployScript()
-                            }
-                        } catch (hudson.AbortException credErr) {
-                            if (usedSshCred) {
-                                throw credErr
-                            }
-                            withCredentials([file(credentialsId: 'aws-ec2-ssh-key', variable: 'SSH_KEY_FILE')]) {
-                                runDeployScript()
-                            }
-                        }
-
-                        env.DEPLOY_TARGET_SUMMARY = "Desplegado por SSH y verificado | Versión=${env.COMMIT_SHORT}" +
-                            (targetPublicUrl ? " | Cloudflare=${targetPublicUrl}" : '')
-                    } catch (err) {
-                        env.GATE_BLOCKED_REASON = "Fallo en script scripts/deploy.sh al desplegar/verificar versión ${env.COMMIT_SHORT}"
-                        env.DEPLOY_TARGET_SUMMARY = "ERROR en despliegue (${env.COMMIT_SHORT})"
-                        throw err
-                    } finally {
-                        sh 'node scripts/jenkins/generate-security-report.js'
-                        publishHTML([
-                            allowMissing: true,
-                            alwaysLinkToLastBuild: true,
-                            keepAll: true,
-                            reportDir: 'odc-reports',
-                            reportFiles: 'informe-owasp-mitre.html',
-                            reportName: 'OWASP-MITRE-Report'
-                        ])
-                    }
+                    env.DEPLOY_TARGET_SUMMARY = "Promovido a rama qa (Commit ${env.COMMIT_SHORT}) -> GitHub Actions QA IA -> Producción (scripts/deploy.sh)"
+                    sh 'node scripts/jenkins/generate-security-report.js'
+                    publishHTML([
+                        allowMissing: true,
+                        alwaysLinkToLastBuild: true,
+                        keepAll: true,
+                        reportDir: 'odc-reports',
+                        reportFiles: 'informe-owasp-mitre.html',
+                        reportName: 'OWASP-MITRE-Report'
+                    ])
                 }
             }
         }
@@ -425,10 +356,10 @@ pipeline {
             script {
                 def bodyHtml = fileExists('odc-reports/email-approved.html')
                     ? readFile(file: 'odc-reports/email-approved.html', encoding: 'UTF-8')
-                    : "<p>Commit ${env.COMMIT_SHORT} (${env.COMMIT_FULL}) aprobado por ${env.APROBADOR} y promovido a QA/AWS.</p>"
+                    : "<p>Commit ${env.COMMIT_SHORT} (${env.COMMIT_FULL}) aprobado por ${env.APROBADOR} y promovido a QA.</p>"
                 emailext(
                     to: "${env.APPROVER_EMAIL}",
-                    subject: "[APROBADO -> QA/AWS] Commit ${env.COMMIT_SHORT} | Aprobó: ${env.APROBADOR}",
+                    subject: "[APROBADO -> QA] Commit ${env.COMMIT_SHORT} | Aprobó: ${env.APROBADOR}",
                     mimeType: 'text/html',
                     body: bodyHtml,
                     attachmentsPattern: 'odc-reports/informe-owasp-mitre-adjunto.html'

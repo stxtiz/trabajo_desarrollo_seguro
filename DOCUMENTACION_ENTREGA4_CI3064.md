@@ -17,30 +17,32 @@
 flowchart TB
     User["Usuario Final (Navegador Web)"] -->|"HTTPS TLS 1.3 (Dominio Cloudflare)"| CF["Cloudflare Edge / Worker<br/>(*.workers.dev o Dominio DNS Proxied)<br/>WAF ASVS 5.0 + Cabeceras HSTS/CSP/DENY<br/>EC2_ORIGIN_URL = http://ALB_DNS"]
 
-    subgraph CI["Servidor CI/CD Independiente (Sin AWS CLI ni credenciales IAM)"]
-        Jenkins["Servidor Jenkins<br/>(SAST + OWASP/MITRE + JUnit)<br/>Invoca ./scripts/deploy.sh vía SSH + curl"]
-        GitHub["GitHub (desarrollo -> qa -> produccion)<br/>Webhook + Environments Approvals"]
-        GitHub <--> Jenkins
+    subgraph CI["CI/CD Desacoplado (Jenkins Externo + GitHub Actions — Sin AWS CLI)"]
+        Jenkins["Servidor Jenkins (desarrollo)<br/>Tests ASVS 5.0 + SAST + OWASP/MITRE<br/>Aprobación Humana -> Promueve a qa"]
+        GitHubQA["GitHub Actions (rama qa)<br/>QA Automatizado con IA (qa-ai.yml)<br/>Aprobación Environment -> produccion"]
+        GitHubProd["GitHub Actions (rama produccion)<br/>Actualiza Cloudflare + invoca<br/>./scripts/deploy.sh produccion <SHA> por SSH"]
+        Jenkins -->|"Push aprobado (PAT)"| GitHubQA
+        GitHubQA -->|"Merge aprobado"| GitHubProd
     end
 
-    subgraph AWS["AWS Cloud - VPC 10.20.0.0/16 (pnk-carta-digital-vpc) | Región us-east-1"]
+    subgraph AWS["AWS Cloud - VPC 10.20.0.0/16 (pnk-carta-digital-vpc) | Producción us-east-1"]
         IGW["Internet Gateway (IGW)"]
         CF -->|"HTTP Puerto 80 hacia DNS fijo del ALB"| IGW
 
         subgraph PublicAZ1["Subred Pública AZ-a (10.20.1.0/24)"]
             ALB["Application Load Balancer<br/>(pnk-carta-digital-alb)<br/>Health Check: GET /health"]
-            EC2A["EC2 #1 ASG (Ubuntu 24.04)<br/>React 19 Frontend (:80 -> :8080)<br/>Node.js Express API (:3000 interno)"]
+            EC2A["EC2 #1 Producción ASG (Ubuntu 24.04)<br/>React 19 Frontend (:80 -> :8080)<br/>Node.js Express API (:3000 interno)"]
         end
 
         subgraph PublicAZ2["Subred Pública AZ-b (10.20.2.0/24)"]
-            EC2B["EC2 #2 ASG (Ubuntu 24.04)<br/>React 19 Frontend (:80 -> :8080)<br/>Node.js Express API (:3000 interno)"]
+            EC2B["EC2 #2 Producción ASG (Ubuntu 24.04)<br/>React 19 Frontend (:80 -> :8080)<br/>Node.js Express API (:3000 interno)"]
         end
 
         IGW --> ALB
         ALB -->|"Balanceo HTTP :80"| EC2A
         ALB -->|"Balanceo HTTP :80"| EC2B
-        Jenkins -.->|"SSH ED25519 (rolling deploy)<br/>+ Verificación HTTPS /api/health"| EC2A
-        Jenkins -.->|"SSH ED25519 (rolling deploy)<br/>+ Verificación HTTPS /api/health"| EC2B
+        GitHubProd -.->|"SSH (scripts/deploy.sh)<br/>+ Verificación HTTPS /api/health"| EC2A
+        GitHubProd -.->|"SSH (scripts/deploy.sh)<br/>+ Verificación HTTPS /api/health"| EC2B
 
         subgraph PrivateSubnets["Subredes Privadas Aisladas en 2 AZs (10.20.11.0/24 y 10.20.12.0/24)"]
             RDSPrimary[("Amazon RDS PostgreSQL 16 (Primario AZ-a)<br/>publicly_accessible = false<br/>SG rds_sg: TCP 5432 SOLO desde ec2_sg")]
@@ -102,15 +104,16 @@ flowchart TB
 | **3. Build Frontend** | `pnpm install --frozen-lockfile` + `pnpm run build` (React 19 + Vite). | **Bloquea si falla la compilación**. Impide publicar bundles rotos o dependencias sin lockfile verificado. |
 | **4. SAST + OWASP/MITRE** | `scripts/jenkins/sast-asvs-scan.js` (reglas ASVS 1.2.4, 1.2.1, 5.3.3, 6.4.1) + `OWASP-DC` (`dependency-check` con NVD + CWE/CVE) + `generate-security-report.js`. | **Bloquea si SAST detecta >= 1 hallazgo `HIGH`/`CRITICAL` o si Dependency-Check detecta `CVSS >= 7.0` (`failedTotalCritical: 1`, `failedTotalHigh: 1`, `stopBuild: true`)**. Justificación: vulnerabilidades `HIGH`/`CRITICAL` (RCE, SQLi, XSS, secretos expuestos) representan riesgo explotable directo en producción. |
 | **5. Aprobación por Correo** | Envía correo HTML con informe adjunto (`informe-owasp-mitre-adjunto.html`) y espera `input` manual capturando `APROBADOR` y `COMENTARIO_QA`. | Compuerta humana obligatoria antes de promover a `qa` y AWS. |
-| **6. Promoción a Git `qa`** | Promueve código validado a la rama `qa` manteniendo `qa-ai/` e incluyendo en el mensaje el commit y usuario aprobador. | Dispara QA con IA y auditoría en GitHub Environments. |
-| **7. Despliegue en AWS** | Invoca `./scripts/deploy.sh qa "${COMMIT_SHORT}"` y regenera el informe con estado final. | **Bloquea si falla despliegue o `/api/health` no confirma `version == ${COMMIT_SHORT}`**. |
+| **6. Promoción a Git `qa`** | Promueve código validado a la rama `qa` manteniendo `qa-ai/` e incluyendo en el mensaje el commit y usuario aprobador. | Dispara QA con IA en GitHub Actions (`qa-ai.yml`). |
+| **7. QA con IA (`qa` en GitHub)** | GitHub Actions ejecuta auditoría QA con IA y espera aprobación en GitHub Environment `qa` antes de promover a `produccion`. | Compuerta de QA antes de producción (sin requerir servidor EC2 de QA). |
+| **8. Despliegue Producción (`produccion` en GitHub)** | GitHub Actions (`deploy-produccion.yml`) actualiza Cloudflare e invoca `./scripts/deploy.sh produccion <COMMIT_SHORT>` vía SSH sobre las EC2 de producción. | **Bloquea si falla despliegue SSH o `/api/health` no confirma `version == <COMMIT_SHORT>`**. |
 
 ### 2.2. Credenciales e Identidad (Separación de Ambientes — Principio de Mínimo Privilegio)
 
-- **Aislamiento de Jenkins respecto a AWS:** El servidor Jenkins opera **fuera del plano de control de AWS** (sin AWS CLI, sin `AWS_ACCESS_KEY_ID` ni permisos IAM administrativos sobre VPC/RDS/EC2). Su único acceso hacia las instancias de aplicación es **SSH autenticado con llave privada ED25519** almacenada en **Jenkins Credentials (`aws-ec2-ssh-key`)**, inyectada temporalmente en memoria solo durante la etapa de despliegue (`withCredentials`).
+- **Aislamiento total de Jenkins respecto a AWS:** El servidor Jenkins opera **fuera del ecosistema AWS** (sin AWS CLI, sin credenciales IAM y sin acceso SSH a producción). Solo posee `github-pat-pnk` (Contents R/W para promover a `qa`), `nvd-api-key` (NVD) y `smtp-gmail-creds` (correo de aprobaciones) en **Jenkins Credentials Store**.
+- **Despliegue restringido a GitHub Actions (`environment: produccion`):** Únicamente el workflow de la rama `produccion` (protegido por aprobación manual en GitHub Environments) recibe los secretos `AWS_EC2_HOST`, `AWS_EC2_USER` y `AWS_EC2_SSH_KEY` para invocar `./scripts/deploy.sh produccion <version>` por SSH hacia las EC2 de producción (sin AWS CLI ni permisos IAM sobre VPC/RDS).
 - **Entrega de secretos a Node.js:**
   - Las credenciales de **PostgreSQL RDS**, `PASSWORD_PEPPER` y configuración de producción se generan al aprovisionar AWS (`infra/aws/templates/user_data.sh.tftpl`) con entropía CSPRNG y se guardan exclusivamente en `/opt/carta-digital/.env` con permisos `chmod 600`.
-  - Jenkins gestiona el PAT de GitHub (`github-pat-pnk`), la API Key de NVD (`nvd-api-key`), las credenciales SMTP (`smtp-gmail-creds`) y la llave SSH (`aws-ec2-ssh-key`) en **Jenkins Credentials Store** con enmascaramiento automático en consola.
   - Ninguna credencial ni variable privada viaja en Git, en el bundle estático `frontend/dist/` ni en los registros JSON del pipeline (`backend/src/config/logger.js` redacta claves sensibles con `[REDACTED_ASVS5]`).
 
 ---
@@ -119,12 +122,12 @@ flowchart TB
 
 ### 3.1. Prerrequisitos e Infraestructura Previa en AWS
 
-Antes de invocar `scripts/deploy.sh`, deben existir en AWS (`us-east-1`):
+Antes de invocar `scripts/deploy.sh`, deben existir en AWS (`us-east-1`, ambiente único de producción):
 1. VPC con 2 subredes públicas y 2 privadas (`pnk-carta-digital-vpc`).
 2. Application Load Balancer (`pnk-carta-digital-alb`) con Target Group en `/health`.
 3. Auto Scaling Group (`pnk-carta-digital-asg`) con >= 2 instancias EC2 Ubuntu con Docker y `/opt/carta-digital/.env`.
 4. Amazon RDS PostgreSQL 16 Multi-AZ (`pnk-carta-digital-postgres`) en subredes privadas.
-5. En Jenkins (sin AWS CLI): solo `ssh` y `curl`, credencial `aws-ec2-ssh-key` (`.pem` de despliegue) y variable `DEPLOY_HOSTS` (IPs de las EC2 destino).
+5. En GitHub Secrets (`environment: produccion`): `AWS_EC2_HOST` (IP o lista de IPs separadas por coma de producción), `AWS_EC2_USER` (`ubuntu`) y `AWS_EC2_SSH_KEY` (llave privada SSH). Sin AWS CLI.
 
 *(Si la infraestructura base aún no existe en AWS, se aprovisiona desde AWS CloudShell o PC con `./infra/aws/1-desplegar-aws.sh`.)*
 
@@ -132,16 +135,16 @@ Antes de invocar `scripts/deploy.sh`, deben existir en AWS (`us-east-1`):
 
 - **Ruta del script:** `scripts/deploy.sh`
 - **Sintaxis:** `./scripts/deploy.sh <ambiente> <version>`
-  - `<ambiente>`: `qa` | `produccion` | `aws`
+  - `<ambiente>`: `produccion` | `qa` | `aws`
   - `<version>`: código SHA corto de commit o tag válido (`^[a-zA-Z0-9._-]{3,40}$`)
 
 ```bash
-# Ejemplo reproducible con valores ficticios (sin AWS CLI):
+# Ejemplo reproducible con valores ficticios (sin AWS CLI, igual a como lo invoca GitHub Actions en produccion):
 export DEPLOY_HOSTS="198.51.100.10,198.51.100.11"
 export DEPLOY_USER="ubuntu"
 export SSH_KEY_FILE="/tmp/pnk-ec2-deploy-key.pem"
 export PUBLIC_APP_URL="https://carta-digital.ejemplo-equipo.workers.dev"
-./scripts/deploy.sh qa 9f4c2a1
+./scripts/deploy.sh produccion 9f4c2a1
 ```
 
 ### 3.3. Comprobación de Versión Publicada y Rollback
