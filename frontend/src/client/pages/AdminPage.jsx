@@ -37,8 +37,15 @@ export default function AdminPage() {
     }
   }, [location.pathname, location.search, navigate]);
 
+  const hasAdminAccess = Boolean(sesion?.autenticado && sesion?.rol === 'admin' && isAdmin);
+
   useEffect(() => {
-    document.title = 'Panel CRUD Admin - Carta Digital PNK';
+    document.title = hasAdminAccess
+      ? 'Panel de Administración | Carta Digital'
+      : 'Sección no disponible | Carta Digital';
+  }, [hasAdminAccess]);
+
+  useEffect(() => {
     recargarCarta().catch(() => {});
   }, [recargarCarta]);
 
@@ -68,20 +75,36 @@ export default function AdminPage() {
       <NavbarAuth />
       <ProductModal />
 
-      <section className="py-4">
+      <main className="py-4">
         <div className="container contendor p-4">
-          {!sesion?.autenticado || sesion?.rol !== 'admin' || !isAdmin ? (
-            <div className="card border-danger my-3">
-              <div className="card-body text-center">
-                <h4 className="text-danger mb-3">
-                  Acceso restringido exclusivamente a Administradores (OWASP ASVS v5.0 V4.1)
-                </h4>
-                <p className="mb-3">
-                  Inicia sesión con una cuenta con rol de administrador en la barra superior para
-                  administrar restaurantes, cartas, categorías, ítems, comentarios y usuarios.
+          {!hasAdminAccess ? (
+            <div className="card border-0 shadow-sm my-4 mx-auto" style={{ maxWidth: '34rem' }}>
+              <div className="card-body text-center py-5 px-4">
+                <div className="mb-3 text-secondary">
+                  <svg
+                    aria-hidden="true"
+                    width="44"
+                    height="44"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="1.75"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  >
+                    <rect x="3" y="11" width="18" height="11" rx="2" ry="2" />
+                    <path d="M7 11V7a5 5 0 0 1 10 0v4" />
+                  </svg>
+                </div>
+                <h1 className="h4 font-weight-bold text-dark mb-2">
+                  Sección no disponible
+                </h1>
+                <p className="text-muted mb-4">
+                  No cuentas con permisos para acceder a esta vista en este momento. Inicia sesión
+                  con una cuenta autorizada o regresa al inicio.
                 </p>
-                <Link to="/carta" className="btn btn-primary">
-                  Volver a la Carta Digital
+                <Link to="/carta" className="btn btn-primary px-4 py-2">
+                  Volver al inicio
                 </Link>
               </div>
             </div>
@@ -89,9 +112,9 @@ export default function AdminPage() {
             <>
               <div className="d-flex flex-wrap justify-content-between align-items-center mb-3 pb-2 border-bottom">
                 <div>
-                  <h3 className="mb-1">Panel Administrativo CRUD</h3>
+                  <h1 className="h3 mb-1">Panel de Administración</h1>
                   <small className="text-muted">
-                    Gestión centralizada bajo OWASP ASVS v5.0 Nivel 3 (Tokens opacos &amp; CSRF)
+                    Gestión centralizada de restaurantes, cartas, categorías, productos y usuarios
                   </small>
                 </div>
                 <div className="form-inline mt-2 mt-md-0">
@@ -197,7 +220,7 @@ export default function AdminPage() {
             </>
           )}
         </div>
-      </section>
+      </main>
 
       <Footer variant="carta" />
     </>

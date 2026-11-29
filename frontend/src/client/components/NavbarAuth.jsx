@@ -1,9 +1,10 @@
 import { useState } from 'react';
-import { Link, useLocation } from 'react-router-dom';
+import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { useApp } from '../context/AppContext.jsx';
 
 export default function NavbarAuth() {
   const location = useLocation();
+  const navigate = useNavigate();
   const {
     sesion,
     isAdmin,
@@ -18,9 +19,10 @@ export default function NavbarAuth() {
   const [usuario, setUsuario] = useState('');
   const [password, setPassword] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const [loggingOut, setLoggingOut] = useState(false);
   const [switchingRest, setSwitchingRest] = useState(false);
 
-  const isOnAdmin = location.pathname === '/admin';
+  const isOnAdmin = location.pathname.startsWith('/admin');
 
   async function handleSubmit(ev) {
     ev.preventDefault();
@@ -35,12 +37,18 @@ export default function NavbarAuth() {
     }
   }
 
-  async function handleLogout(ev) {
-    ev.preventDefault();
+  async function handleLogout() {
+    if (loggingOut) return;
+    setLoggingOut(true);
     try {
+      if (isOnAdmin) {
+        navigate('/carta', { replace: true });
+      }
       await logout();
     } catch (err) {
       showModal(err.message || 'No fue posible cerrar la sesión.');
+    } finally {
+      setLoggingOut(false);
     }
   }
 
@@ -104,9 +112,14 @@ export default function NavbarAuth() {
         ) : (
           <span>
             {`Bienvenido : ${sesion.nombre} - `}
-            <a href="#" onClick={handleLogout}>
+            <button
+              type="button"
+              className="btn btn-link p-0 align-baseline"
+              onClick={handleLogout}
+              disabled={loggingOut}
+            >
               Cerrar Sesión
-            </a>
+            </button>
             {isAdmin && (
               <>
                 <Link to="/admin" id="btn-panel-admin" className="btn btn-sm btn-warning ml-2 mr-2">
