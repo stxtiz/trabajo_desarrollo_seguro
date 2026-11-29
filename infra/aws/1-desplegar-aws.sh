@@ -253,13 +253,24 @@ if [ -n "$EXISTING_RDS_STATUS" ]; then
     fi
 
     REUSE_DB_PASS="$(generate_rds_password)"
-    echo "  Sincronizando credencial de conexión en Amazon RDS (${RDS_ID})..."
-    aws rds modify-db-instance \
-      --region "$TARGET_REGION" \
+    CURR_MULTI_AZ="$(aws rds describe-db-instances --region "$TARGET_REGION" \
       --db-instance-identifier "$RDS_ID" \
-      --master-user-password "$REUSE_DB_PASS" \
-      --apply-immediately >/dev/null
-    echo "  Esperando confirmación de Amazon RDS (~30-45 seg)..."
+      --query "DBInstances[0].MultiAZ" --output text 2>/dev/null || echo "False")"
+    RDS_MODIFY_ARGS=(
+      --region "$TARGET_REGION"
+      --db-instance-identifier "$RDS_ID"
+      --master-user-password "$REUSE_DB_PASS"
+      --apply-immediately
+    )
+    if [ "$CURR_MULTI_AZ" != "True" ] && [ "$CURR_MULTI_AZ" != "true" ]; then
+      echo "  Habilitando modo Multi-AZ sobre Amazon RDS reutilizado (${RDS_ID}) sin perder datos..."
+      RDS_MODIFY_ARGS+=(--multi-az)
+    else
+      echo "  Amazon RDS reutilizado (${RDS_ID}) ya tiene Multi-AZ habilitado."
+    fi
+    echo "  Sincronizando credencial de conexión en Amazon RDS (${RDS_ID})..."
+    aws rds modify-db-instance "${RDS_MODIFY_ARGS[@]}" >/dev/null
+    echo "  Esperando confirmación de Amazon RDS (~30-60 seg)..."
     sleep 10
     aws rds wait db-instance-available --region "$TARGET_REGION" --db-instance-identifier "$RDS_ID"
 
@@ -338,7 +349,7 @@ else
     echo ""
     echo "No se detectó una instancia Amazon RDS activa (${RDS_ID}) en ${TARGET_REGION}."
     echo "¿Deseas crear la base de datos Amazon RDS PostgreSQL en este despliegue?"
-    echo "  - 'S' (Por defecto - Recomendado): Crea Amazon RDS PostgreSQL 16 en subred privada (~6-10 min)."
+    echo "  - 'S' (Por defecto - Recomendado): Crea Amazon RDS PostgreSQL 16 Multi-AZ en subredes privadas (~8-12 min)."
     echo "  - 'n': Despliega SIN Amazon RDS usando PostgreSQL en contenedor Docker local en EC2 (~2 min)."
     echo "         (Nota: sin RDS, cada EC2 usa su propia BD local en lugar de una BD compartida.)"
     CREATE_RDS_CONFIRM=""
@@ -369,8 +380,8 @@ if [ "$REUSE_EXISTING_RDS" = "true" ]; then
   echo "[4/4] Reutilizando VPC y Amazon RDS (${RDS_ID}); creando EIP, ALB y Auto Scaling Group (2 EC2 en 2 AZs)..."
   echo "      (Despliegue rápido: suele tardar entre 2 y 3 minutos)"
 elif [ "$CREATE_RDS" = "true" ]; then
-  echo "[4/4] Creando VPC, Security Groups, RDS PostgreSQL 16, EIP, ALB y Auto Scaling Group (2 EC2 en 2 AZs)..."
-  echo "      (Esto suele tardar entre 6 y 10 minutos principalmente por Amazon RDS)"
+  echo "[4/4] Creando VPC, Security Groups, RDS PostgreSQL 16 Multi-AZ, EIP, ALB y Auto Scaling Group (2 EC2 en 2 AZs)..."
+  echo "      (Esto suele tardar entre 8 y 12 minutos principalmente por Amazon RDS Multi-AZ)"
 else
   echo "[4/4] Creando VPC, Security Groups, EIP, ALB y Auto Scaling Group sin Amazon RDS (PostgreSQL local en Docker)..."
   echo "      (Despliegue rápido: suele tardar entre 2 y 3 minutos)"

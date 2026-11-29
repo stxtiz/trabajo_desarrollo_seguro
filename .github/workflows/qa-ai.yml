@@ -8,6 +8,7 @@ on:
 
 permissions:
   contents: write
+  # actions: write incluye permiso de lectura sobre /actions/runs/{run_id}/approvals
   actions: write
   models: read
 
@@ -19,11 +20,81 @@ jobs:
     name: "QA IA (GitHub Copilot Models) - Auditoria OWASP ASVS 5.0 L3"
     runs-on: ubuntu-latest
     environment: qa
+    outputs:
+      commit_short: ${{ steps.trace.outputs.commit_short }}
+      commit_sha: ${{ steps.trace.outputs.commit_sha }}
+      jenkins_approver: ${{ steps.trace.outputs.jenkins_approver }}
+      github_approver: ${{ steps.trace.outputs.github_approver }}
     steps:
       - name: Checkout rama QA
         uses: actions/checkout@v5
         with:
           ref: qa
+
+      - name: Resolver Trazabilidad de Commit y Aprobadores (Jenkins + GitHub)
+        id: trace
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT || secrets.PAT_TOKEN || secrets.GITHUB_TOKEN }}
+          DEFAULT_ACTOR: ${{ github.triggering_actor || github.actor }}
+        run: |
+          COMMIT_SHA="$(git rev-parse HEAD)"
+          COMMIT_SHORT="$(git rev-parse --short HEAD)"
+          COMMIT_MSG="$(git log -1 --pretty=%s)"
+          COMMIT_BODY="$(git log -1 --pretty=%B)"
+          COMMIT_AUTHOR="$(git log -1 --pretty='%an <%ae>')"
+
+          JENKINS_APPROVER="$(printf '%s' "$COMMIT_BODY" | node -e '
+            const fs = require("fs");
+            const msg = fs.readFileSync(0, "utf8");
+            const m = msg.match(/aprobado commit [^\n]*?\bpor\s+([^-\n\r]+)/i);
+            console.log(m ? m[1].trim() : "No registrado (push directo o manual)");
+          ')"
+
+          APPROVALS_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/approvals" 2>/dev/null || echo '[]')"
+          PARSED_GH="$(printf '%s' "$APPROVALS_JSON" | node -e '
+            const fs = require("fs");
+            const raw = fs.readFileSync(0, "utf8");
+            const fallbackActor = process.env.DEFAULT_ACTOR || "github-actions";
+            let approver = `${fallbackActor} (ejecución sin revisor adicional)`;
+            let note = "Sin comentario adicional";
+            try {
+              const list = JSON.parse(raw);
+              if (Array.isArray(list) && list.length > 0) {
+                const approved = list.filter((a) => String(a.state || "").toLowerCase() === "approved");
+                const items = approved.length > 0 ? approved : list;
+                const names = items.map((a) => a.user?.login).filter(Boolean);
+                if (names.length > 0) {
+                  approver = Array.from(new Set(names)).join(", ");
+                }
+                const comments = items.map((a) => a.comment).filter(Boolean);
+                if (comments.length > 0) {
+                  note = comments.join(" | ");
+                }
+              }
+            } catch {}
+            console.log(JSON.stringify({ approver, note }));
+          ')"
+
+          GITHUB_APPROVER="$(printf '%s' "$PARSED_GH" | node -e 'const fs=require("fs"); console.log(JSON.parse(fs.readFileSync(0,"utf8")).approver)')"
+          GITHUB_APPROVAL_NOTE="$(printf '%s' "$PARSED_GH" | node -e 'const fs=require("fs"); console.log(JSON.parse(fs.readFileSync(0,"utf8")).note)')"
+
+          {
+            echo "QA_COMMIT_SHA=$COMMIT_SHA"
+            echo "QA_COMMIT_SHORT=$COMMIT_SHORT"
+            echo "QA_COMMIT_MSG=$COMMIT_MSG"
+            echo "QA_COMMIT_AUTHOR=$COMMIT_AUTHOR"
+            echo "QA_JENKINS_APPROVER=$JENKINS_APPROVER"
+            echo "QA_GITHUB_APPROVER=$GITHUB_APPROVER"
+            echo "QA_GITHUB_APPROVAL_NOTE=$GITHUB_APPROVAL_NOTE"
+            echo "GITHUB_REPOSITORY=$GITHUB_REPOSITORY"
+          } >> "$GITHUB_ENV"
+
+          {
+            echo "commit_short=$COMMIT_SHORT"
+            echo "commit_sha=$COMMIT_SHA"
+            echo "jenkins_approver=$JENKINS_APPROVER"
+            echo "github_approver=$GITHUB_APPROVER"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Preparar directorio de reportes QA con permisos para contenedor non-root (UID 1000)
         run: |
@@ -79,10 +150,10 @@ jobs:
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git fetch origin produccion:produccion
           git checkout produccion
-          git rm -rf --ignore-unmatch frontend backend database
-          git checkout origin/qa -- frontend backend database .env.example .gitignore README.md
+          git rm -rf --ignore-unmatch frontend backend database infra scripts/deploy.sh
+          git checkout origin/qa -- frontend backend database infra scripts/deploy.sh docker-compose.rds.yml .env.example .gitignore README.md
           if ! git diff --cached --quiet; then
-            git commit -m "chore(release): codigo auditado y aprobado por IA en QA promovido a produccion"
+            git commit -m "chore(release): codigo auditado en QA (${{ needs.qa_ai_testing.outputs.commit_short }}) aprobado por Jenkins:${{ needs.qa_ai_testing.outputs.jenkins_approver }} GitHub:${{ needs.qa_ai_testing.outputs.github_approver }}"
             git push origin produccion
             echo "promoted=true" >> $GITHUB_OUTPUT
             echo "Codigo promovido exitosamente a la rama produccion."

@@ -460,12 +460,34 @@ async function main() {
   const aiAudit = await consultarGitHubCopilotModels(testResults);
 
   const failed = testResults.filter((r) => r.status !== 'PASS');
+  const commitShort = process.env.QA_COMMIT_SHORT || 'N/A';
+  const commitSha = process.env.QA_COMMIT_SHA || 'N/A';
+  const commitMsg = process.env.QA_COMMIT_MSG || 'Sin mensaje';
+  const commitAuthor = process.env.QA_COMMIT_AUTHOR || 'Desconocido';
+  const jenkinsApprover = process.env.QA_JENKINS_APPROVER || 'No especificado';
+  const githubApprover = process.env.QA_GITHUB_APPROVER || 'No especificado';
+  const githubNote = process.env.QA_GITHUB_APPROVAL_NOTE || 'Sin comentario adicional';
+  const ghRepo = process.env.GITHUB_REPOSITORY || 'stxtiz/trabajo_desarrollo_seguro';
+  const commitLink = commitSha !== 'N/A' ? `[\`${commitShort}\`](https://github.com/${ghRepo}/commit/${commitSha})` : `\`${commitShort}\``;
+
   const reportLines = [
     '# INFORME DE QA AUTOMATIZADO CON IA (OWASP ASVS v5.0 NIVEL 3)',
     '',
     `- **Fecha de Ejecución:** ${new Date().toISOString()}`,
     `- **Motor de IA:** ${aiAudit.source}`,
     `- **Estado Global:** ${failed.length === 0 ? '✅ APROBADO (PASS)' : '❌ FALLIDO (FAIL)'}`,
+    '',
+    '## 0. Trazabilidad del Commit y Cadena de Aprobaciones (Jenkins + GitHub)',
+    '',
+    '| Campo | Detalle Verificado |',
+    '| :--- | :--- |',
+    `| **Código del Commit (Corto)** | ${commitLink} |`,
+    `| **Código del Commit (SHA Completo)** | \`${commitSha}\` |`,
+    `| **Autor del Commit** | ${commitAuthor} |`,
+    `| **Mensaje** | ${commitMsg} |`,
+    `| **Aprobado en Jenkins por** | **${jenkinsApprover}** |`,
+    `| **Aprobado en GitHub Environments por** | **${githubApprover}** |`,
+    `| **Nota / Comentario de Aprobación** | ${githubNote} |`,
     '',
     '## 1. Matriz de Pruebas Dinámicas Ejecutadas',
     '',

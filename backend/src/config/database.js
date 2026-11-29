@@ -55,7 +55,11 @@ async function ensureSchema() {
         `ALTER TABLE restaurantes ADD COLUMN IF NOT EXISTS foto_data TEXT DEFAULT NULL`,
         `ALTER TABLE cartas ADD COLUMN IF NOT EXISTS foto_data TEXT DEFAULT NULL`,
         `ALTER TABLE categorias ADD COLUMN IF NOT EXISTS foto_data TEXT DEFAULT NULL`,
-        `ALTER TABLE items ADD COLUMN IF NOT EXISTS foto_data TEXT DEFAULT NULL`
+        `ALTER TABLE items ADD COLUMN IF NOT EXISTS foto_data TEXT DEFAULT NULL`,
+        `ALTER TABLE comentarios ADD COLUMN IF NOT EXISTS usuario_id INTEGER DEFAULT NULL REFERENCES usuarios(id) ON DELETE SET NULL`,
+        `INSERT INTO usuarios (nombre, email, password, rol, estado)
+         VALUES ('Carlos', 'carlos@gmail.com', '$pbkdf2-sha512$310000$pnk_salt_carlos_2026_asvs5$922b9e6089cb4ced812c3a3dc49ef204655eb8ab125a2d8a5aa817821e31217a49119c845c631cf2ffd0e26a930f321e32b6ab1e9d9a040b6b272f49ff40a985', 'user', '1')
+         ON CONFLICT (email) DO NOTHING`
       ];
       for (const sql of statements) {
         await pool.query(sql);

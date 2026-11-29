@@ -21,7 +21,8 @@ const env = Object.freeze({
   SESSION_ABSOLUTE_TIMEOUT_SEC: Number.parseInt(process.env.SESSION_ABSOLUTE_TIMEOUT_SEC || '14400', 10), // 4 horas (ASVS v5.0 L3 V3.3)
   CORS_ORIGIN: process.env.CORS_ORIGIN || 'http://localhost:8080',
   ENFORCE_HTTPS: process.env.ENFORCE_HTTPS === '1' || IS_PROD,
-  PASSWORD_PEPPER: process.env.PASSWORD_PEPPER || 'pnk-asvs5-l3-default-dev-pepper-change-in-prod'
+  PASSWORD_PEPPER: process.env.PASSWORD_PEPPER || 'pnk-asvs5-l3-default-dev-pepper-change-in-prod',
+  APP_VERSION: String(process.env.APP_VERSION || '3.0.0').replace(/[^a-zA-Z0-9._-]/g, '').slice(0, 40) || '3.0.0'
 });
 
 if (IS_PROD && (!env.PG_PASSWORD || env.PASSWORD_PEPPER.includes('default-dev-pepper'))) {

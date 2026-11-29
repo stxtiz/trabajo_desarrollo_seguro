@@ -32,6 +32,11 @@ output "rds_endpoint" {
   value       = local.rds_endpoint
 }
 
+output "rds_multi_az" {
+  description = "Indica si Amazon RDS PostgreSQL esta configurado en modo Multi-AZ"
+  value       = var.create_rds ? (var.reuse_existing_rds ? data.aws_db_instance.existing_postgres[0].multi_az : aws_db_instance.postgres[0].multi_az) : false
+}
+
 output "ssh_private_key_path" {
   description = "Ruta local de la llave privada SSH ED25519 generada automáticamente"
   value       = local_file.private_key_pem.filename

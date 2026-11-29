@@ -25,6 +25,7 @@ services:
       SESSION_ABSOLUTE_TIMEOUT_SEC: ${SESSION_ABSOLUTE_TIMEOUT_SEC:-14400}
       CORS_ORIGIN: ${CORS_ORIGIN}
       ENFORCE_HTTPS: ${ENFORCE_HTTPS:-1}
+      APP_VERSION: ${APP_VERSION:-3.0.0}
     volumes:
       - ./certs/rds-global-bundle.pem:/app/certs/rds-global-bundle.pem:ro
     networks:

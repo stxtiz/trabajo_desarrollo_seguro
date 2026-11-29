@@ -36,6 +36,7 @@ services:
       POSTGRES_PASSWORD: ${QA_POSTGRES_PASSWORD:-pnk_qa_secure_pass_2026}
       CORS_ORIGIN: http://frontend-qa:8080
       ENFORCE_HTTPS: "0"
+      APP_VERSION: ${QA_COMMIT_SHORT:-qa}
     depends_on:
       db-qa:
         condition: service_healthy
@@ -67,6 +68,14 @@ services:
       GITHUB_TOKEN: ${GITHUB_TOKEN:-}
       GITHUB_AI_MODEL: ${GITHUB_AI_MODEL:-gpt-4o-mini}
       QA_TEST_ADMIN_PASSWORD: ${QA_TEST_ADMIN_PASSWORD:-admin01}
+      QA_COMMIT_SHA: ${QA_COMMIT_SHA:-}
+      QA_COMMIT_SHORT: ${QA_COMMIT_SHORT:-}
+      QA_COMMIT_MSG: ${QA_COMMIT_MSG:-}
+      QA_COMMIT_AUTHOR: ${QA_COMMIT_AUTHOR:-}
+      QA_JENKINS_APPROVER: ${QA_JENKINS_APPROVER:-No especificado}
+      QA_GITHUB_APPROVER: ${QA_GITHUB_APPROVER:-No especificado}
+      QA_GITHUB_APPROVAL_NOTE: ${QA_GITHUB_APPROVAL_NOTE:-}
+      GITHUB_REPOSITORY: ${GITHUB_REPOSITORY:-stxtiz/trabajo_desarrollo_seguro}
     volumes:
       - ./qa-ai/reports:/app/reports
     depends_on:

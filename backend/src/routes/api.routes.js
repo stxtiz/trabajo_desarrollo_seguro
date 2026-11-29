@@ -1,6 +1,9 @@
 'use strict';
 
+const os = require('os');
+const crypto = require('crypto');
 const express = require('express');
+const env = require('../config/env');
 const CartaController = require('../controllers/CartaController');
 const AuthController = require('../controllers/AuthController');
 const CarritoController = require('../controllers/CarritoController');
@@ -14,8 +17,9 @@ const db = require('../config/database');
 const JsonView = require('../views/JsonView');
 
 const router = express.Router();
+const NODE_REF = crypto.createHash('sha256').update(os.hostname()).digest('hex').slice(0, 8);
 
-// Endpoint de salud para Docker, Cloudflare y QA IA
+// Endpoint de salud para Docker, Cloudflare y verificación de despliegue (Cache-Control: no-store)
 router.get('/health', async (req, res) => {
   try {
     const dbOk = await db.checkHealth();
@@ -25,6 +29,8 @@ router.get('/health', async (req, res) => {
     return JsonView.success(res, {
       status: 'healthy',
       service: 'pnk-carta-digital-backend',
+      version: env.APP_VERSION,
+      nodeRef: NODE_REF,
       asvsVersion: '5.0-L3',
       urlObfuscation: 'enabled',
       timestamp: new Date().toISOString()
@@ -63,8 +69,10 @@ router.post('/v1/carrito/items', verifyCsrf, validateRestauranteRef, CarritoCont
 router.delete('/v1/carrito/items/:itemToken', verifyCsrf, validateRestauranteRef, CarritoController.eliminarItem);
 router.delete('/v1/carrito', verifyCsrf, CarritoController.vaciarCarrito);
 
-// 4. Comentarios (vinculado a la sesión y referencia ofuscada, sin ID en la URL)
+// 4. Comentarios (vinculado a la sesión, referencia ofuscada y control de propiedad horizontal V8)
 router.post('/v1/comentarios', requireAuth, verifyCsrf, validateRestauranteRef, ComentarioController.crearComentario);
+router.get('/v1/comentarios/:comentarioToken', requireAuth, ComentarioController.obtenerComentarioPropio);
+router.delete('/v1/comentarios/:comentarioToken', requireAuth, verifyCsrf, ComentarioController.eliminarComentarioPropio);
 
 // 5. Panel CRUD Administrativo (OWASP ASVS v5.0 Level 3: RBAC admin + CSRF + Tokens opacos)
 router.use('/v1/admin', requireAuth, requireAdmin, verifyCsrf);
