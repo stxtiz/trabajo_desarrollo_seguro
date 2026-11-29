@@ -140,6 +140,7 @@ class AuthController {
         await SesionModel.eliminar(sid);
       }
       clearSessionCookie(res, req);
+      res.setHeader('Clear-Site-Data', '"cookies", "storage", "cache"');
 
       const sesionAnon = await SesionModel.crear({
         restauranteId,
