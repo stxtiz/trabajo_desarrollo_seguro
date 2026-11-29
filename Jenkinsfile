@@ -144,6 +144,9 @@ pipeline {
                         }
                     }
 
+                    // Generar informe ejecutivo OWASP + MITRE (compatible con CSP de Jenkins) y correos HTML
+                    sh 'node scripts/jenkins/generate-security-report.js'
+
                     // Publicar gráficas en Jenkins (OWASP Dependency-Check + Warnings Next Generation + HTML)
                     dependencyCheckPublisher(
                         pattern: 'odc-reports/dependency-check-report.xml'
@@ -159,44 +162,9 @@ pipeline {
                         alwaysLinkToLastBuild: true,
                         keepAll: true,
                         reportDir: 'odc-reports',
-                        reportFiles: 'dependency-check-report.html',
+                        reportFiles: 'informe-owasp-mitre.html',
                         reportName: 'OWASP-MITRE-Report'
                     ])
-
-                    // Extraer resumen de vulnerabilidades (CVEs y CWEs de MITRE) para incluirlo en el correo
-                    env.OWASP_SUMMARY = sh(
-                        script: '''
-                            node -e '
-                                const fs = require("fs");
-                                const p = "odc-reports/dependency-check-report.json";
-                                if (!fs.existsSync(p)) {
-                                  console.log("Reporte JSON no generado.");
-                                  process.exit(0);
-                                }
-                                const data = JSON.parse(fs.readFileSync(p, "utf8"));
-                                const counts = { CRITICAL: 0, HIGH: 0, MEDIUM: 0, LOW: 0, OTHER: 0 };
-                                const refs = new Set();
-                                for (const dep of (data.dependencies || [])) {
-                                  for (const v of (dep.vulnerabilities || [])) {
-                                    const sev = String(v.severity || "OTHER").toUpperCase();
-                                    counts[sev] = (counts[sev] || 0) + 1;
-                                    const cwes = (v.cwes || []).slice(0, 2).join(", ");
-                                    if (refs.size < 10) {
-                                      refs.add(`${v.name || "CVE"} [${sev}]${cwes ? " (" + cwes + ")" : ""}`);
-                                    }
-                                  }
-                                }
-                                const total = Object.values(counts).reduce((a, b) => a + b, 0);
-                                let out = `Total: ${total} (Críticas: ${counts.CRITICAL}, Altas: ${counts.HIGH}, Medias: ${counts.MEDIUM}, Bajas: ${counts.LOW})`;
-                                if (refs.size > 0) {
-                                  out += "\\nMuestra CVE/MITRE CWE:\\n- " + Array.from(refs).join("\\n- ");
-                                }
-                                console.log(out);
-                            '
-                        ''',
-                        returnStdout: true
-                    ).trim()
-                    echo "Resumen OWASP/MITRE:\n${env.OWASP_SUMMARY}"
                 }
             }
         }
@@ -204,39 +172,14 @@ pipeline {
         stage('5. Aprobación por Correo para Promover a QA') {
             steps {
                 script {
-                    def esc = { s ->
-                        (s ?: '').replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
-                    }
+                    def approvalBody = readFile(file: 'odc-reports/email-approval.html', encoding: 'UTF-8')
 
                     emailext(
                         to: "${env.APPROVER_EMAIL}",
                         subject: "[PENDIENTE QA] Revisar commit ${env.COMMIT_SHORT} - ${env.COMMIT_MSG}",
                         mimeType: 'text/html',
-                        body: """
-                            <div style="font-family:Arial,sans-serif;max-width:680px;color:#222;">
-                              <h2 style="color:#0d6efd;">Solicitud de Aprobación para Promoción a QA</h2>
-                              <p>Las validaciones automáticas en <code>desarrollo</code> (sintaxis, tests RBAC/ASVS, build de Vite y auditoría <strong>OWASP + MITRE CVE/CWE</strong>) finalizaron correctamente.</p>
-                              <ul>
-                                <li><strong>Proyecto:</strong> Carta Digital — PNK Security</li>
-                                <li><strong>Rama origen:</strong> <code>desarrollo</code> &rarr; <code>qa</code></li>
-                                <li><strong>Commit:</strong> <a href="${env.COMMIT_URL}">${esc(env.COMMIT_SHORT)}</a></li>
-                                <li><strong>Autor:</strong> ${esc(env.COMMIT_AUTHOR)}</li>
-                                <li><strong>Mensaje:</strong> ${esc(env.COMMIT_MSG)}</li>
-                              </ul>
-                              <h3>Resumen OWASP Dependency-Check (MITRE CVE / CWE)</h3>
-                              <pre style="background:#f8f9fa;border:1px solid #dee2e6;padding:10px;border-radius:6px;">${esc(env.OWASP_SUMMARY)}</pre>
-                              <p>Ver reporte completo: <a href="${env.BUILD_URL}OWASP-MITRE-Report/">Abrir Reporte OWASP + MITRE en Jenkins</a></p>
-                              <h3>Archivos modificados</h3>
-                              <pre style="background:#f8f9fa;border:1px solid #dee2e6;padding:10px;border-radius:6px;">${esc(env.COMMIT_FILES)}</pre>
-                              <p style="margin:24px 0;">
-                                <a href="${env.BUILD_URL}input/"
-                                   style="background:#198754;color:#ffffff;padding:12px 22px;text-decoration:none;border-radius:6px;font-weight:bold;display:inline-block;">
-                                   Revisar y Aprobar / Rechazar en Jenkins
-                                </a>
-                              </p>
-                              <p style="font-size:12px;color:#666;">Build #${env.BUILD_NUMBER} — Si no se aprueba en 24 horas se cancelará automáticamente.</p>
-                            </div>
-                        """
+                        body: approvalBody,
+                        attachmentsPattern: 'odc-reports/informe-owasp-mitre-adjunto.html'
                     )
 
                     def decision = input(
@@ -260,6 +203,9 @@ pipeline {
                         env.APROBADOR     = 'Revisor'
                         env.COMENTARIO_QA = decision ? decision.toString() : ''
                     }
+
+                    // Actualiza plantilla de correo final con el aprobador y comentario reales
+                    sh 'node scripts/jenkins/generate-security-report.js --emails-only'
                 }
             }
         }
@@ -301,58 +247,54 @@ pipeline {
     post {
         success {
             script {
+                def bodyHtml = fileExists('odc-reports/email-approved.html')
+                    ? readFile(file: 'odc-reports/email-approved.html', encoding: 'UTF-8')
+                    : "<p>Commit ${env.COMMIT_SHORT} aprobado por ${env.APROBADOR} y promovido a QA.</p>"
                 emailext(
                     to: "${env.APPROVER_EMAIL}",
                     subject: "[APROBADO -> QA] Commit ${env.COMMIT_SHORT} promovido a QA",
                     mimeType: 'text/html',
-                    body: """
-                        <div style="font-family:Arial,sans-serif;max-width:680px;color:#222;">
-                          <h2 style="color:#198754;">Commit promovido a QA exitosamente</h2>
-                          <p>El commit <a href="${env.COMMIT_URL}">${env.COMMIT_SHORT}</a> fue aprobado por <strong>${env.APROBADOR}</strong> y ya se subió a la rama <code>qa</code>.</p>
-                          <p><strong>Comentario:</strong> ${env.COMENTARIO_QA}</p>
-                          <p><strong>Reporte OWASP + MITRE:</strong> <a href="${env.BUILD_URL}OWASP-MITRE-Report/">Ver reporte</a></p>
-                          <p><strong>Ejecución Jenkins:</strong> <a href="${env.BUILD_URL}">${env.BUILD_URL}</a></p>
-                        </div>
-                    """
+                    body: bodyHtml,
+                    attachmentsPattern: 'odc-reports/informe-owasp-mitre-adjunto.html'
                 )
             }
         }
         aborted {
             script {
+                if (!fileExists('odc-reports/email-rejected.html') && fileExists('scripts/jenkins/generate-security-report.js')) {
+                    sh 'node scripts/jenkins/generate-security-report.js --emails-only || true'
+                }
+                def bodyHtml = fileExists('odc-reports/email-rejected.html')
+                    ? readFile(file: 'odc-reports/email-rejected.html', encoding: 'UTF-8')
+                    : "<p>Commit ${env.COMMIT_SHORT} rechazado o cancelado. NO pasó a QA.</p>"
                 emailext(
                     to: "${env.APPROVER_EMAIL}",
                     subject: "[RECHAZADO / CANCELADO] Commit ${env.COMMIT_SHORT} NO pasó a QA",
                     mimeType: 'text/html',
-                    body: """
-                        <div style="font-family:Arial,sans-serif;max-width:680px;color:#222;">
-                          <h2 style="color:#dc3545;">Promoción a QA rechazada o expirada</h2>
-                          <p>El commit <a href="${env.COMMIT_URL}">${env.COMMIT_SHORT}</a> fue rechazado o venció el tiempo de espera y <strong>NO se promovió a la rama <code>qa</code></strong>.</p>
-                          <p><strong>Detalle en Jenkins:</strong> <a href="${env.BUILD_URL}">${env.BUILD_URL}</a></p>
-                        </div>
-                    """
+                    body: bodyHtml
                 )
             }
         }
         failure {
             script {
+                if (!fileExists('odc-reports/email-failed.html') && fileExists('scripts/jenkins/generate-security-report.js')) {
+                    sh 'node scripts/jenkins/generate-security-report.js --emails-only || true'
+                }
+                def bodyHtml = fileExists('odc-reports/email-failed.html')
+                    ? readFile(file: 'odc-reports/email-failed.html', encoding: 'UTF-8')
+                    : "<p>Commit ${env.COMMIT_SHORT} falló en las validaciones automáticas.</p>"
                 emailext(
                     to: "${env.APPROVER_EMAIL}",
                     subject: "[FALLÓ PIPELINE] Commit ${env.COMMIT_SHORT} bloqueado antes de QA",
                     mimeType: 'text/html',
                     attachLog: true,
-                    body: """
-                        <div style="font-family:Arial,sans-serif;max-width:680px;color:#222;">
-                          <h2 style="color:#dc3545;">Fallaron las validaciones automáticas en desarrollo</h2>
-                          <p>El commit <a href="${env.COMMIT_URL}">${env.COMMIT_SHORT}</a> falló en sintaxis, tests, build o auditoría OWASP/MITRE.</p>
-                          <p>Se adjunta el log completo de consola. También puedes verlo aquí: <a href="${env.BUILD_URL}console">${env.BUILD_URL}console</a></p>
-                        </div>
-                    """
+                    body: bodyHtml
                 )
             }
         }
-        always {
+        cleanup {
             script {
-                // Limpia el workspace para mantener libre el almacenamiento de la EC2
+                // cleanup corre SIEMPRE al final (después de enviar los correos en success/aborted/failure)
                 try {
                     cleanWs()
                 } catch (ignored) {
