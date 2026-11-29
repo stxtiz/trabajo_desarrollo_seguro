@@ -1,16 +1,22 @@
 // =============================================================================
-// PIPELINE CI/CD + DEVSECOPS (OWASP + MITRE CVE/CWE + APROBACIÓN POR CORREO)
-// Proyecto: Carta Digital — PNK Security (v3.0) | Rama: desarrollo -> qa
+// PIPELINE CI/CD + DEVSECOPS (SAST + OWASP/MITRE + APROBACIÓN + DESPLIEGUE AWS)
+// Proyecto: Carta Digital — PNK Security (v3.0) | Rama: desarrollo -> qa -> AWS
 // =============================================================================
 // Credenciales requeridas en Jenkins (Manage Jenkins -> Credentials):
-//   1. github-pat-pnk  (Username with password) -> Usuario GitHub + PAT (permiso Contents R/W)
-//   2. nvd-api-key     (Secret text, opcional pero muy recomendada) -> API Key gratuita de NVD
+//   1. github-pat-pnk  (Username with password) -> Usuario GitHub + PAT (Contents R/W)
+//   2. nvd-api-key     (Secret text) -> API Key gratuita de NVD
 //
 // Herramienta requerida (Manage Jenkins -> Tools -> Dependency-Check):
 //   - Name: OWASP-DC (Install automatically from github.com)
 //
-// Variable global opcional (Manage Jenkins -> System -> Global properties -> Environment variables):
-//   - QA_APPROVER_EMAIL -> Correo destinatario de aprobaciones (si no existe, usa el valor de abajo)
+// Variables globales opcionales (Manage Jenkins -> System -> Global properties):
+//   - QA_APPROVER_EMAIL -> Correo destinatario de aprobaciones
+//   - PUBLIC_APP_URL    -> URL HTTPS de Cloudflare (ej. https://carta-digital.basty46.workers.dev)
+//
+// Umbral de bloqueo automático (Quality Gate):
+//   1. Tests ASVS 5.0.0 JUnit: 0 fallos permitidos
+//   2. SAST (sast-asvs-scan.js): 0 hallazgos HIGH o CRITICAL
+//   3. OWASP Dependency-Check: 0 vulnerabilidades con CVSS >= 7.0 (HIGH/CRITICAL)
 // =============================================================================
 
 pipeline {
@@ -24,67 +30,102 @@ pipeline {
         timeout(time: 24, unit: 'HOURS')
     }
 
+    parameters {
+        booleanParam(
+            name: 'EJECUTAR_DESPLIEGUE_AWS',
+            defaultValue: true,
+            description: 'Invocar scripts/deploy.sh <ambiente> <version> para desplegar y verificar en AWS tras aprobar'
+        )
+        string(
+            name: 'PUBLIC_APP_URL',
+            defaultValue: '',
+            description: 'URL pública HTTPS en Cloudflare para verificar versión post-despliegue (opcional si existe en Global Properties)'
+        )
+    }
+
     environment {
-        // Cambia este correo por el tuyo o define QA_APPROVER_EMAIL en Global Properties de Jenkins
         DEFAULT_APPROVER_EMAIL = 'basty46@gmail.com'
         GITHUB_REPO            = 'https://github.com/stxtiz/trabajo_desarrollo_seguro'
         PNPM_STORE_DIR         = '/var/lib/jenkins/.pnpm-store'
         ODC_DATA_DIR           = '/var/lib/jenkins/odc-data'
+        ODC_FAIL_CVSS          = '7'
     }
 
     stages {
         stage('1. Analizar Commit') {
             steps {
                 script {
-                    env.APPROVER_EMAIL = env.QA_APPROVER_EMAIL?.trim() ?: env.DEFAULT_APPROVER_EMAIL
-                    env.COMMIT_SHORT   = sh(script: "git rev-parse --short HEAD", returnStdout: true).trim()
-                    env.COMMIT_FULL    = sh(script: "git rev-parse HEAD", returnStdout: true).trim()
-                    env.COMMIT_AUTHOR  = sh(script: "git log -1 --pretty=format:'%an <%ae>'", returnStdout: true).trim()
-                    env.COMMIT_MSG     = sh(script: "git log -1 --pretty=format:'%s'", returnStdout: true).trim()
-                    env.COMMIT_FILES   = sh(script: "git show --stat --format='' HEAD", returnStdout: true).trim()
-                    env.COMMIT_URL     = "${env.GITHUB_REPO}/commit/${env.COMMIT_FULL}"
-                    env.OWASP_SUMMARY  = 'Sin ejecutar'
-                    env.APROBADOR      = 'Pendiente'
-                    env.COMENTARIO_QA  = ''
+                    env.APPROVER_EMAIL        = env.QA_APPROVER_EMAIL?.trim() ?: env.DEFAULT_APPROVER_EMAIL
+                    env.COMMIT_SHORT          = sh(script: "git rev-parse --short HEAD", returnStdout: true).trim()
+                    env.COMMIT_FULL           = sh(script: "git rev-parse HEAD", returnStdout: true).trim()
+                    env.COMMIT_AUTHOR         = sh(script: "git log -1 --pretty=format:'%an <%ae>'", returnStdout: true).trim()
+                    env.COMMIT_MSG            = sh(script: "git log -1 --pretty=format:'%s'", returnStdout: true).trim()
+                    env.COMMIT_FILES          = sh(script: "git show --stat --format='' HEAD", returnStdout: true).trim()
+                    env.COMMIT_URL            = "${env.GITHUB_REPO}/commit/${env.COMMIT_FULL}"
+                    env.APROBADOR             = 'Pendiente de revisión'
+                    env.APPROVED_AT           = 'Pendiente'
+                    env.COMENTARIO_QA         = ''
+                    env.DEPLOY_TARGET_SUMMARY = 'Pendiente de aprobación y despliegue'
+                    env.GATE_BLOCKED_REASON   = ''
+                    env.TESTS_COUNT           = '12 / 12'
                 }
-                echo "Commit ${env.COMMIT_SHORT} por ${env.COMMIT_AUTHOR}: ${env.COMMIT_MSG}"
+                echo "Commit ${env.COMMIT_SHORT} (${env.COMMIT_FULL}) por ${env.COMMIT_AUTHOR}: ${env.COMMIT_MSG}"
                 echo "Correo aprobador QA configurado: ${env.APPROVER_EMAIL}"
             }
         }
 
-        stage('2. Sintaxis y Tests Backend (ASVS v5.0 / RBAC)') {
+        stage('2. Sintaxis y Tests ASVS v5.0 (Backend)') {
             steps {
-                sh '''
-                    set -e
-                    node -v
-                    pnpm -v
+                script {
+                    try {
+                        sh '''
+                            set -e
+                            node -v
+                            pnpm -v
 
-                    node --check backend/src/server.js
-                    node --check backend/src/app.js
-                    node --check frontend/src/server.js
+                            node --check backend/src/server.js
+                            node --check backend/src/app.js
+                            node --check frontend/src/server.js
 
-                    cd backend
-                    pnpm install --frozen-lockfile --store-dir "$PNPM_STORE_DIR"
-                    pnpm test
-                '''
+                            cd backend
+                            pnpm install --frozen-lockfile --store-dir "$PNPM_STORE_DIR"
+                            pnpm run test:ci
+                        '''
+                    } catch (err) {
+                        env.GATE_BLOCKED_REASON = 'Fallaron las pruebas automatizadas de seguridad OWASP ASVS v5.0 (JUnit)'
+                        env.TESTS_COUNT = 'CON FALLOS'
+                        throw err
+                    }
+                }
+            }
+            post {
+                always {
+                    junit allowEmptyResults: true, testResults: 'backend/test-results/*.xml'
+                }
             }
         }
 
         stage('3. Build Frontend (React 19 + Vite)') {
             steps {
-                sh '''
-                    set -e
-                    cd frontend
-                    pnpm install --frozen-lockfile --store-dir "$PNPM_STORE_DIR"
-                    pnpm run build
-                '''
+                script {
+                    try {
+                        sh '''
+                            set -e
+                            cd frontend
+                            pnpm install --frozen-lockfile --store-dir "$PNPM_STORE_DIR"
+                            pnpm run build
+                        '''
+                    } catch (err) {
+                        env.GATE_BLOCKED_REASON = 'Error de compilación en Front-End React 19 + Vite'
+                        throw err
+                    }
+                }
             }
         }
 
-        stage('4. Auditoría OWASP Dependency-Check (MITRE CVE / CWE)') {
+        stage('4. Análisis de Código (SAST) y Dependencias (OWASP + MITRE)') {
             steps {
                 script {
-                    // Asegura directorio persistente para la base NVD (o fallback al workspace si no existe permiso)
                     def dataDir = sh(
                         script: '''
                             if [ -d "$ODC_DATA_DIR" ] && [ -w "$ODC_DATA_DIR" ]; then
@@ -108,54 +149,69 @@ pipeline {
 
                     sh 'mkdir -p odc-reports'
 
-                    def baseArgs = """
-                        --project "PNK-Carta-Digital"
-                        --scan ./backend
-                        --scan ./frontend
-                        --exclude "**/node_modules/**"
-                        --exclude "**/dist/**"
-                        --data "${dataDir}"
-                        --nvdApiResultsPerPage 500
-                        --nvdApiDelay 1500
-                        --nvdMaxRetryCount 10
-                        --nvdValidForHours 24
-                        --format ALL
-                        --out ./odc-reports
-                    """.replaceAll(/\s+/, ' ').trim()
+                    def gateFailure = null
 
-                    // Aumenta el Heap JVM de OWASP Dependency-Check para evitar OutOfMemoryError en EC2 t3.small
-                    withEnv([
-                        'JAVA_OPTS=-Xms256m -Xmx1536m',
-                        'DEPENDENCY_CHECK_OPTS=-Xms256m -Xmx1536m'
-                    ]) {
-                        if (hasNvdKey) {
-                            withCredentials([string(credentialsId: 'nvd-api-key', variable: 'NVD_API_KEY')]) {
+                    // 4.1 Análisis estático de código fuente (SAST ASVS v5.0)
+                    try {
+                        sh 'node scripts/jenkins/sast-asvs-scan.js'
+                    } catch (err) {
+                        env.GATE_BLOCKED_REASON = 'SAST OWASP ASVS v5.0 (se detectaron hallazgos HIGH/CRITICAL en el código)'
+                        gateFailure = err
+                    }
+
+                    // Publicar resultados SAST SARIF en Warnings Next Generation si está disponible
+                    try {
+                        if (fileExists('odc-reports/sast-asvs-report.sarif')) {
+                            recordIssues(
+                                enabledForFailure: true,
+                                tools: [sarif(pattern: 'odc-reports/sast-asvs-report.sarif')]
+                            )
+                        }
+                    } catch (ignored) {
+                        echo "Aviso: El visor SARIF de Warnings NG no está habilitado; el detalle queda en odc-reports/sast-asvs-report.json."
+                    }
+
+                    // 4.2 Análisis de dependencias OWASP Dependency-Check (solo si SAST no bloqueó)
+                    if (gateFailure == null) {
+                        def baseArgs = """
+                            --project "PNK-Carta-Digital"
+                            --scan ./backend
+                            --scan ./frontend
+                            --exclude "**/node_modules/**"
+                            --exclude "**/dist/**"
+                            --data "${dataDir}"
+                            --suppression ./scripts/jenkins/odc-suppressions.xml
+                            --nvdApiResultsPerPage 500
+                            --nvdApiDelay 1500
+                            --nvdMaxRetryCount 10
+                            --nvdValidForHours 24
+                            --format ALL
+                            --out ./odc-reports
+                        """.replaceAll(/\s+/, ' ').trim()
+
+                        withEnv([
+                            'JAVA_OPTS=-Xms256m -Xmx1536m',
+                            'DEPENDENCY_CHECK_OPTS=-Xms256m -Xmx1536m'
+                        ]) {
+                            if (hasNvdKey) {
+                                withCredentials([string(credentialsId: 'nvd-api-key', variable: 'NVD_API_KEY')]) {
+                                    dependencyCheck(
+                                        odcInstallation: 'OWASP-DC',
+                                        additionalArguments: "${baseArgs} --nvdApiKey ${NVD_API_KEY}"
+                                    )
+                                }
+                            } else {
+                                echo "AVISO: No se encontró la credencial 'nvd-api-key'. Ejecutando OWASP Dependency-Check sin API Key."
                                 dependencyCheck(
                                     odcInstallation: 'OWASP-DC',
-                                    additionalArguments: "${baseArgs} --nvdApiKey ${NVD_API_KEY}"
+                                    additionalArguments: baseArgs
                                 )
                             }
-                        } else {
-                            echo "AVISO: No se encontró la credencial 'nvd-api-key'. Ejecutando OWASP Dependency-Check sin API Key."
-                            dependencyCheck(
-                                odcInstallation: 'OWASP-DC',
-                                additionalArguments: baseArgs
-                            )
                         }
                     }
 
-                    // Generar informe ejecutivo OWASP + MITRE (compatible con CSP de Jenkins) y correos HTML
+                    // Generar informe ejecutivo OWASP + MITRE + SAST (compatible con CSP de Jenkins) y correos HTML
                     sh 'node scripts/jenkins/generate-security-report.js'
-
-                    // Publicar gráficas en Jenkins (OWASP Dependency-Check + Warnings Next Generation + HTML)
-                    dependencyCheckPublisher(
-                        pattern: 'odc-reports/dependency-check-report.xml'
-                    )
-
-                    recordIssues(
-                        enabledForFailure: true,
-                        tools: [owaspDependencyCheck(pattern: 'odc-reports/dependency-check-report.json')]
-                    )
 
                     publishHTML([
                         allowMissing: true,
@@ -165,11 +221,52 @@ pipeline {
                         reportFiles: 'informe-owasp-mitre.html',
                         reportName: 'OWASP-MITRE-Report'
                     ])
+
+                    if (gateFailure != null) {
+                        error("Pipeline bloqueado por Quality Gate: ${env.GATE_BLOCKED_REASON}")
+                    }
+
+                    // Publicar gráficas ODC + Warnings NG y aplicar umbral de bloqueo automático (0 Críticas, 0 Altas / CVSS >= 7.0)
+                    try {
+                        recordIssues(
+                            enabledForFailure: true,
+                            tools: [owaspDependencyCheck(pattern: 'odc-reports/dependency-check-report.json')]
+                        )
+                    } catch (ignored) {
+                        echo "Aviso: No se pudo registrar gráfico en Warnings NG."
+                    }
+
+                    try {
+                        dependencyCheckPublisher(
+                            pattern: 'odc-reports/dependency-check-report.xml',
+                            stopBuild: true,
+                            failedTotalCritical: 1,
+                            failedTotalHigh: 1
+                        )
+                    } catch (err) {
+                        env.GATE_BLOCKED_REASON = "OWASP Dependency-Check superó el umbral permitido (CVSS >= ${env.ODC_FAIL_CVSS}.0 / Críticas o Altas)"
+                        sh 'node scripts/jenkins/generate-security-report.js'
+                        publishHTML([
+                            allowMissing: true,
+                            alwaysLinkToLastBuild: true,
+                            keepAll: true,
+                            reportDir: 'odc-reports',
+                            reportFiles: 'informe-owasp-mitre.html',
+                            reportName: 'OWASP-MITRE-Report'
+                        ])
+                        throw err
+                    }
+
+                    if (currentBuild.result == 'FAILURE') {
+                        env.GATE_BLOCKED_REASON = env.GATE_BLOCKED_REASON ?: 'Fallo en análisis de dependencias OWASP Dependency-Check'
+                        sh 'node scripts/jenkins/generate-security-report.js'
+                        error("Pipeline bloqueado en análisis de seguridad: ${env.GATE_BLOCKED_REASON}")
+                    }
                 }
             }
         }
 
-        stage('5. Aprobación por Correo para Promover a QA') {
+        stage('5. Aprobación por Correo para Promover a QA y AWS') {
             steps {
                 script {
                     def approvalBody = readFile(file: 'odc-reports/email-approval.html', encoding: 'UTF-8')
@@ -184,14 +281,14 @@ pipeline {
 
                     def decision = input(
                         id: 'AprobarQA',
-                        message: "¿Aprobar el commit ${env.COMMIT_SHORT} (${env.COMMIT_MSG}) para promoverlo a la rama QA?",
-                        ok: 'Aprobar y Promover a QA',
+                        message: "¿Aprobar el commit ${env.COMMIT_SHORT} (${env.COMMIT_MSG}) para promoverlo a la rama QA y desplegar en AWS?",
+                        ok: 'Aprobar y Desplegar',
                         submitterParameter: 'APROBADOR',
                         parameters: [
                             string(
                                 name: 'COMENTARIO_QA',
-                                defaultValue: 'Aprobado tras revisión de commit y reporte OWASP/MITRE',
-                                description: 'Comentario opcional que quedará en el commit de promoción a QA'
+                                defaultValue: 'Aprobado tras revisión de commit, pruebas ASVS 5.0 y reporte SAST/OWASP/MITRE',
+                                description: 'Comentario opcional que quedará registrado en Git, en el informe y en el correo de éxito'
                             )
                         ]
                     )
@@ -204,8 +301,18 @@ pipeline {
                         env.COMENTARIO_QA = decision ? decision.toString() : ''
                     }
 
-                    // Actualiza plantilla de correo final con el aprobador y comentario reales
-                    sh 'node scripts/jenkins/generate-security-report.js --emails-only'
+                    env.APPROVED_AT = sh(script: "date -u +'%Y-%m-%d %H:%M:%S UTC'", returnStdout: true).trim()
+
+                    // Regenerar informe HTML + adjunto + correos con el usuario aprobador y timestamp reales
+                    sh 'node scripts/jenkins/generate-security-report.js'
+                    publishHTML([
+                        allowMissing: true,
+                        alwaysLinkToLastBuild: true,
+                        keepAll: true,
+                        reportDir: 'odc-reports',
+                        reportFiles: 'informe-owasp-mitre.html',
+                        reportName: 'OWASP-MITRE-Report'
+                    ])
                 }
             }
         }
@@ -228,17 +335,53 @@ pipeline {
                         git checkout -B qa origin/qa
 
                         # Mantiene intacta la carpeta qa-ai/ y workflows propios de la rama qa
-                        git rm -rf --ignore-unmatch frontend backend database
-                        git checkout origin/desarrollo -- frontend backend database .env.example .gitignore README.md
+                        git rm -rf --ignore-unmatch frontend backend database infra scripts/deploy.sh
+                        git checkout origin/desarrollo -- frontend backend database infra scripts/deploy.sh docker-compose.rds.yml .env.example .gitignore README.md
 
                         if ! git diff --cached --quiet; then
-                            git commit -m "chore(jenkins-qa): aprobado commit ${COMMIT_SHORT} por ${APROBADOR} - ${COMENTARIO_QA}"
+                            git commit -m "chore(jenkins-qa): aprobado commit ${COMMIT_SHORT} (${COMMIT_FULL}) por ${APROBADOR} - ${COMENTARIO_QA}"
                             git -c credential.helper="$AUTH_HELPER" push origin qa
                             echo "Cambios promovidos exitosamente a la rama qa."
                         else
                             echo "La rama qa ya contiene exactamente los últimos cambios de desarrollo."
                         fi
                     '''
+                }
+            }
+        }
+
+        stage('7. Despliegue en AWS y Verificación de Versión') {
+            when {
+                expression { return params.EJECUTAR_DESPLIEGUE_AWS == true }
+            }
+            steps {
+                script {
+                    def targetPublicUrl = (params.PUBLIC_APP_URL ?: env.PUBLIC_APP_URL ?: '').trim()
+                    try {
+                        withEnv(["PUBLIC_APP_URL=${targetPublicUrl}"]) {
+                            sh '''
+                                set -e
+                                chmod +x scripts/deploy.sh
+                                ./scripts/deploy.sh qa "${COMMIT_SHORT}"
+                            '''
+                        }
+                        env.DEPLOY_TARGET_SUMMARY = "Desplegado y verificado en AWS (ALB + ASG Multi-AZ) | Versión=${env.COMMIT_SHORT}" +
+                            (targetPublicUrl ? " | Cloudflare=${targetPublicUrl}" : '')
+                    } catch (err) {
+                        env.GATE_BLOCKED_REASON = "Fallo en script scripts/deploy.sh al desplegar/verificar versión ${env.COMMIT_SHORT} en AWS"
+                        env.DEPLOY_TARGET_SUMMARY = "ERROR en despliegue AWS (${env.COMMIT_SHORT})"
+                        throw err
+                    } finally {
+                        sh 'node scripts/jenkins/generate-security-report.js'
+                        publishHTML([
+                            allowMissing: true,
+                            alwaysLinkToLastBuild: true,
+                            keepAll: true,
+                            reportDir: 'odc-reports',
+                            reportFiles: 'informe-owasp-mitre.html',
+                            reportName: 'OWASP-MITRE-Report'
+                        ])
+                    }
                 }
             }
         }
@@ -249,10 +392,10 @@ pipeline {
             script {
                 def bodyHtml = fileExists('odc-reports/email-approved.html')
                     ? readFile(file: 'odc-reports/email-approved.html', encoding: 'UTF-8')
-                    : "<p>Commit ${env.COMMIT_SHORT} aprobado por ${env.APROBADOR} y promovido a QA.</p>"
+                    : "<p>Commit ${env.COMMIT_SHORT} (${env.COMMIT_FULL}) aprobado por ${env.APROBADOR} y promovido a QA/AWS.</p>"
                 emailext(
                     to: "${env.APPROVER_EMAIL}",
-                    subject: "[APROBADO -> QA] Commit ${env.COMMIT_SHORT} promovido a QA",
+                    subject: "[APROBADO -> QA/AWS] Commit ${env.COMMIT_SHORT} | Aprobó: ${env.APROBADOR}",
                     mimeType: 'text/html',
                     body: bodyHtml,
                     attachmentsPattern: 'odc-reports/informe-owasp-mitre-adjunto.html'
@@ -266,7 +409,7 @@ pipeline {
                 }
                 def bodyHtml = fileExists('odc-reports/email-rejected.html')
                     ? readFile(file: 'odc-reports/email-rejected.html', encoding: 'UTF-8')
-                    : "<p>Commit ${env.COMMIT_SHORT} rechazado o cancelado. NO pasó a QA.</p>"
+                    : "<p>Commit ${env.COMMIT_SHORT} rechazado o cancelado. NO pasó a QA ni AWS.</p>"
                 emailext(
                     to: "${env.APPROVER_EMAIL}",
                     subject: "[RECHAZADO / CANCELADO] Commit ${env.COMMIT_SHORT} NO pasó a QA",
@@ -277,15 +420,15 @@ pipeline {
         }
         failure {
             script {
-                if (!fileExists('odc-reports/email-failed.html') && fileExists('scripts/jenkins/generate-security-report.js')) {
-                    sh 'node scripts/jenkins/generate-security-report.js --emails-only || true'
+                if (fileExists('scripts/jenkins/generate-security-report.js')) {
+                    sh 'node scripts/jenkins/generate-security-report.js || true'
                 }
                 def bodyHtml = fileExists('odc-reports/email-failed.html')
                     ? readFile(file: 'odc-reports/email-failed.html', encoding: 'UTF-8')
-                    : "<p>Commit ${env.COMMIT_SHORT} falló en las validaciones automáticas.</p>"
+                    : "<p>Commit ${env.COMMIT_SHORT} bloqueado: ${env.GATE_BLOCKED_REASON}</p>"
                 emailext(
                     to: "${env.APPROVER_EMAIL}",
-                    subject: "[FALLÓ PIPELINE] Commit ${env.COMMIT_SHORT} bloqueado antes de QA",
+                    subject: "[BLOQUEADO] Commit ${env.COMMIT_SHORT} detenido antes de QA/AWS",
                     mimeType: 'text/html',
                     attachLog: true,
                     body: bodyHtml

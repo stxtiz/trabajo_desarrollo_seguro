@@ -38,6 +38,7 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-pnk_dev_secret_2026}
       CORS_ORIGIN: ${CORS_ORIGIN:-http://localhost:8080}
       ENFORCE_HTTPS: "0"
+      APP_VERSION: ${APP_VERSION:-dev}
     ports:
       - "127.0.0.1:3000:3000"
     volumes:

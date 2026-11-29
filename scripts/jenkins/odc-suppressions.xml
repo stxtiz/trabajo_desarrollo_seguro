@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<suppressions xmlns="https://jeremylong.github.io/DependencyCheck/dependency-suppression.1.3.xsd">
+  <!--
+    Plantilla oficial de supresiones OWASP Dependency-Check (PNK Security — ASVS v5.0).
+    Cualquier supresión futura debe documentar:
+      1. Identificador CVE / CPE exacto.
+      2. Justificación técnica verificada (ej. falso positivo de plataforma PHP/Java sobre paquete Node).
+      3. Fecha de revisión y aprobación del equipo.
+  -->
+</suppressions>

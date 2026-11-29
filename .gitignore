@@ -10,6 +10,7 @@ qa-ai/reports/*.md
 !qa-ai/reports/.gitkeep
 odc-reports/
 .odc-data/
+backend/test-results/
 DESPLIEGUE_AWS_EC2.md
 DESPLIEGUE_CLOUDFLARE.md
 CUMPLIMIENTO_ASVS_5.0.md

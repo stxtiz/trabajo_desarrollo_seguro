@@ -202,10 +202,18 @@ if (-not [string]::IsNullOrWhiteSpace($existingRdsStatus)) {
         }
 
         $reuseDbPass = New-RdsSyncPassword
+        $currMultiAz = Invoke-AwsCheck -AwsArgs @("rds", "describe-db-instances", "--region", $TargetRegion, "--db-instance-identifier", $rdsId, "--query", "DBInstances[0].MultiAZ", "--output", "text")
+        $rdsModifyArgs = @("rds", "modify-db-instance", "--region", $TargetRegion, "--db-instance-identifier", $rdsId, "--master-user-password", $reuseDbPass, "--apply-immediately")
+        if ($currMultiAz -ne "True" -and $currMultiAz -ne "true") {
+            Write-Host "  Habilitando modo Multi-AZ sobre Amazon RDS reutilizado ($rdsId) sin perder datos..." -ForegroundColor Cyan
+            $rdsModifyArgs += "--multi-az"
+        } else {
+            Write-Host "  Amazon RDS reutilizado ($rdsId) ya tiene Multi-AZ habilitado." -ForegroundColor Gray
+        }
         Write-Host "  Sincronizando credencial de conexion en Amazon RDS ($rdsId)..."
-        $null = & aws rds modify-db-instance --region $TargetRegion --db-instance-identifier $rdsId --master-user-password $reuseDbPass --apply-immediately
+        $null = & aws @rdsModifyArgs
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-        Write-Host "  Esperando confirmacion de Amazon RDS (~30-45 seg)..."
+        Write-Host "  Esperando confirmacion de Amazon RDS (~30-60 seg)..."
         Start-Sleep -Seconds 10
         $null = & aws rds wait db-instance-available --region $TargetRegion --db-instance-identifier $rdsId
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -266,7 +274,7 @@ if (-not [string]::IsNullOrWhiteSpace($existingRdsStatus)) {
         Write-Host ""
         Write-Host "No se detecto una instancia Amazon RDS activa ($rdsId) en $TargetRegion." -ForegroundColor Cyan
         Write-Host "¿Deseas crear la base de datos Amazon RDS PostgreSQL en este despliegue?" -ForegroundColor Yellow
-        Write-Host "  - 'S' (Por defecto - Recomendado): Crea Amazon RDS PostgreSQL 16 en subred privada (~6-10 min)."
+        Write-Host "  - 'S' (Por defecto - Recomendado): Crea Amazon RDS PostgreSQL 16 Multi-AZ en subredes privadas (~8-12 min)."
         Write-Host "  - 'n': Despliega SIN Amazon RDS usando PostgreSQL en contenedor Docker local en EC2 (~2 min)."
         Write-Host "         (Nota: sin RDS, cada EC2 usa su propia BD local en lugar de una BD compartida.)"
         $createRdsConfirm = Read-Host "¿Crear Amazon RDS PostgreSQL? [S/n]"
@@ -291,8 +299,8 @@ if ($reuseExistingRds) {
     Write-Host "[4/4] Reutilizando VPC y Amazon RDS ($rdsId); creando EIP, ALB y Auto Scaling Group (2 EC2 en 2 AZs)..."
     Write-Host "      (Despliegue rapido: suele tardar entre 2 y 3 minutos)" -ForegroundColor Yellow
 } elseif ($createRds) {
-    Write-Host "[4/4] Creando VPC, Security Groups, RDS PostgreSQL 16, EIP, ALB y Auto Scaling Group (2 EC2 en 2 AZs)..."
-    Write-Host "      (Esto suele tardar entre 6 y 10 minutos principalmente por Amazon RDS)" -ForegroundColor Yellow
+    Write-Host "[4/4] Creando VPC, Security Groups, RDS PostgreSQL 16 Multi-AZ, EIP, ALB y Auto Scaling Group (2 EC2 en 2 AZs)..."
+    Write-Host "      (Esto suele tardar entre 8 y 12 minutos principalmente por Amazon RDS Multi-AZ)" -ForegroundColor Yellow
 } else {
     Write-Host "[4/4] Creando VPC, Security Groups, EIP, ALB y Auto Scaling Group sin Amazon RDS (PostgreSQL local en Docker)..."
     Write-Host "      (Despliegue rapido: suele tardar entre 2 y 3 minutos)" -ForegroundColor Yellow

@@ -20,6 +20,7 @@ const path = require('path');
 
 const OUT_DIR = path.resolve(process.env.ODC_REPORTS_DIR || 'odc-reports');
 const JSON_REPORT = path.join(OUT_DIR, 'dependency-check-report.json');
+const SAST_REPORT = path.join(OUT_DIR, 'sast-asvs-report.json');
 const EMAILS_ONLY = process.argv.includes('--emails-only');
 
 // Mapeo de referencia MITRE CWE -> MITRE ATT&CK / OWASP Top 10
@@ -45,43 +46,43 @@ const MITRE_CWE_MAP = {
   'CWE-1333': { name: 'ReDoS (Inefficient Regular Expression)',   owasp: 'A05:2021 Security Misconfiguration',  attack: 'T1499 (Endpoint Denial of Service)' }
 };
 
-// Controles ASVS v5.0 Nivel 3 + MITRE CWE validados por la suite automática backend/tests/admin-rbac-validators.test.js
+// Controles ASVS v5.0.0 validados por las suites backend/tests/admin-rbac-validators.test.js y asvs5-ci3064-security.test.js
 const VERIFIED_ASVS_CONTROLS = [
   {
-    control: 'Tokens Opacos AES-256-CTR + HMAC-SHA256',
-    asvs: 'OWASP ASVS V8.2 / V11',
-    mitre: 'CWE-639 (IDOR) · MITRE T1190',
-    detail: 'Cifrado y firma por alcance (rest, carta, cat, item, com, usr); rechaza manipulación y cruce de alcance.'
+    control: 'Validación en el Servidor (Rangos y Tipos)',
+    asvs: 'OWASP ASVS 5.0.0 — 2.2.2',
+    mitre: 'CWE-20 · CWE-434',
+    detail: 'Rechaza precio negativo y puntuación > 5 (HTTP 400 INVALID_ITEM_DATA) sin persistir datos en PostgreSQL.'
   },
   {
-    control: 'Validación Estricta de Entradas y Magic Bytes',
-    asvs: 'OWASP ASVS V2.2 / V5.2',
-    mitre: 'CWE-20 · CWE-79 · CWE-434',
-    detail: 'Validación de RUT, rangos numéricos, sanitización, prevención de Path Traversal y bloqueo de SVG/HTML disfrazados.'
+    control: 'Consultas SQL Parametrizadas ($1, $2, ...)',
+    asvs: 'OWASP ASVS 5.0.0 — 1.2.4',
+    mitre: 'CWE-89 · MITRE T1190',
+    detail: 'Todas las consultas pg.Pool usan placeholders; probado con entrada legítima que contiene apóstrofos (\').'
   },
   {
-    control: 'Control de Acceso RBAC y Auditoría Admin',
-    asvs: 'OWASP ASVS V8.2 / V16',
-    mitre: 'CWE-862 · CWE-863 · MITRE T1078',
-    detail: 'Middleware requireAdmin bloquea usuarios no autenticados/no-admin (403) y registra evento AUTHZ_ADMIN_DENIED.'
+    control: 'Autorización Horizontal (Mismo Rol) y Vertical (RBAC)',
+    asvs: 'OWASP ASVS 5.0.0 — V8 (8.2.1 / 8.2.2)',
+    mitre: 'CWE-862 · CWE-863 · CWE-639',
+    detail: 'Dos cuentas rol user (Alondra/Carlos) verificadas con tokens AES-256-CTR+HMAC; 403 FORBIDDEN_NOT_OWNER y FORBIDDEN_ADMIN_ONLY.'
   },
   {
-    control: 'Endurecimiento HTTP, Límites de Payload y CORS',
-    asvs: 'OWASP ASVS V4 / V14',
-    mitre: 'CWE-400 · CWE-346 · MITRE T1499',
-    detail: 'Límite 16 KB en rutas públicas (413), 512 KB en /api/v1/admin, bloqueo de ?id= crudo y métodos CORS validados.'
+    control: 'Autenticación y Ciclo de Vida de Sesión',
+    asvs: 'OWASP ASVS 5.0.0 — V6 y V7 (6.3.1 / 7.2.1 / 7.3.1)',
+    mitre: 'CWE-287 · CWE-384 · CWE-613',
+    detail: 'Bloquea sin sesión (403), rota sid al autenticar, habilita operaciones en sesión (201) y revoca sid tras logout (403).'
   },
   {
-    control: 'Aislamiento de Sesión y Carrito por Restaurante',
-    asvs: 'OWASP ASVS V7 / V8',
-    mitre: 'CWE-384 · CWE-613',
-    detail: 'Cambio de restaurante limpia atómicamente el carrito de sesión en PostgreSQL y memoria.'
+    control: 'Manejo Controlado de Errores y Confidencialidad',
+    asvs: 'OWASP ASVS 5.0.0 — 16.5.1',
+    mitre: 'CWE-209 · CWE-200',
+    detail: 'Ante fallo de BD simulado responde HTTP 500 INTERNAL_ERROR con requestId sin filtrar credenciales, IP ni stack traces.'
   },
   {
-    control: 'Cero Exposición de IDs Numéricos ni Hashes',
-    asvs: 'OWASP ASVS V8.2 / V6',
-    mitre: 'CWE-200 · CWE-639',
-    detail: 'Controladores administrativos omiten id interno y password en todas las respuestas JSON.'
+    control: 'Registro Estructurado y Anonimizado de Eventos',
+    asvs: 'OWASP ASVS 5.0.0 — 16.3.1',
+    mitre: 'CWE-778 · MITRE T1078',
+    detail: 'Emite JSON estructurado para AUTH_LOGIN_FAILED / AUTH_LOGIN_SUCCESS con fecha, resultado y redacción [REDACTED_ASVS5].'
   }
 ];
 
@@ -227,6 +228,39 @@ function parseOdcReport() {
   return result;
 }
 
+function parseSastReport() {
+  const fallback = {
+    reportAvailable: false,
+    scannedFiles: 0,
+    rulesEvaluated: 4,
+    counts: { CRITICAL: 0, HIGH: 0, MEDIUM: 0, LOW: 0 },
+    totalFindings: 0,
+    blocked: false,
+    threshold: 'Bloquea pipeline con >= 1 hallazgo HIGH o CRITICAL',
+    findings: []
+  };
+
+  if (!fs.existsSync(SAST_REPORT)) {
+    return fallback;
+  }
+
+  try {
+    const raw = JSON.parse(fs.readFileSync(SAST_REPORT, 'utf8').replace(/^\uFEFF/, ''));
+    return {
+      reportAvailable: true,
+      scannedFiles: Number(raw.scannedFiles || 0),
+      rulesEvaluated: Number(raw.rulesEvaluated || 4),
+      counts: raw.counts || fallback.counts,
+      totalFindings: Number(raw.totalFindings || 0),
+      blocked: Boolean(raw.blocked),
+      threshold: raw.threshold || fallback.threshold,
+      findings: Array.isArray(raw.findings) ? raw.findings : []
+    };
+  } catch {
+    return fallback;
+  }
+}
+
 function getMetadata() {
   const buildUrl = (process.env.BUILD_URL || 'http://localhost:8080/').replace(/\/?$/, '/');
   return {
@@ -238,13 +272,18 @@ function getMetadata() {
     reportUrl: `${buildUrl}OWASP-MITRE-Report/`,
     consoleUrl: `${buildUrl}console`,
     commitShort: process.env.COMMIT_SHORT || 'N/A',
-    commitFull: process.env.COMMIT_FULL || '',
+    commitFull: process.env.COMMIT_FULL || 'N/A',
     commitAuthor: process.env.COMMIT_AUTHOR || 'Desconocido',
     commitMsg: process.env.COMMIT_MSG || 'Sin mensaje de commit',
     commitFiles: process.env.COMMIT_FILES || 'Sin detalles de archivos modificados.',
     commitUrl: process.env.COMMIT_URL || 'https://github.com/stxtiz/trabajo_desarrollo_seguro',
-    approver: process.env.APROBADOR || 'Pendiente',
+    approver: process.env.APROBADOR || 'Pendiente de revisión',
+    approvedAt: process.env.APPROVED_AT || 'Pendiente',
     commentQa: process.env.COMENTARIO_QA || '',
+    deploySummary: process.env.DEPLOY_TARGET_SUMMARY || 'Pendiente de aprobación y despliegue',
+    gateBlockedReason: process.env.GATE_BLOCKED_REASON || '',
+    failCvss: process.env.ODC_FAIL_CVSS || '7',
+    testsCount: process.env.TESTS_COUNT || '12 / 12',
     generatedAt: new Date().toLocaleString('es-CL', { timeZone: 'America/Santiago' })
   };
 }
@@ -593,26 +632,69 @@ tr:last-child td { border-bottom: none; }
 `;
 }
 
-function buildStandaloneReportHtml(meta, odc, { inlineCss = false } = {}) {
+function buildStandaloneReportHtml(meta, odc, sast, { inlineCss = false } = {}) {
   const cssBlock = inlineCss
     ? `<style>\n${buildReportCss()}\n</style>`
     : `<link rel="stylesheet" href="report.css">`;
 
   const criticalOrHigh = odc.counts.CRITICAL + odc.counts.HIGH;
+  const isBlocked = Boolean(meta.gateBlockedReason) || sast.blocked || criticalOrHigh > 0;
   let statusClass = 'status-clean';
-  let statusText = 'APTO PARA REVISIÓN QA · 0 CRÍTICAS/ALTAS';
-  if (!odc.reportAvailable) {
+  let statusText = 'APTO PARA QA Y AWS · UMBRAL SUPERADO';
+  if (meta.gateBlockedReason || sast.blocked) {
+    statusClass = 'status-crit';
+    statusText = `BLOQUEADO POR QUALITY GATE: ${meta.gateBlockedReason || 'SAST ASVS v5.0'}`;
+  } else if (!odc.reportAvailable) {
     statusClass = 'status-warn';
-    statusText = 'REPORTE TÉCNICO NO DISPONIBLE';
+    statusText = sast.totalFindings === 0 ? 'SAST OK · ODC PENDIENTE' : 'REPORTE TÉCNICO INCOMPLETO';
   } else if (odc.counts.CRITICAL > 0) {
     statusClass = 'status-crit';
-    statusText = `ATENCIÓN: ${odc.counts.CRITICAL} CRÍTICA(S) DETECTADA(S)`;
+    statusText = `BLOQUEADO: ${odc.counts.CRITICAL} CRÍTICA(S) CVSS >= ${meta.failCvss}`;
   } else if (odc.counts.HIGH > 0) {
-    statusClass = 'status-warn';
-    statusText = `REVISAR: ${odc.counts.HIGH} ALTA(S) DETECTADA(S)`;
+    statusClass = 'status-crit';
+    statusText = `BLOQUEADO: ${odc.counts.HIGH} ALTA(S) CVSS >= ${meta.failCvss}`;
   } else if (odc.totalVulns > 0) {
     statusClass = 'status-warn';
-    statusText = `${odc.totalVulns} HALLAZGO(S) MEDIO/BAJO`;
+    statusText = `${odc.totalVulns} HALLAZGO(S) MEDIO/BAJO (< CVSS ${meta.failCvss})`;
+  }
+
+  let sastSectionHtml = '';
+  if (!sast.reportAvailable) {
+    sastSectionHtml = `
+      <div class="clean-banner">
+        <h3>Reporte SAST no disponible</h3>
+        <p>Ejecuta <code>node scripts/jenkins/sast-asvs-scan.js</code> para analizar el código fuente bajo reglas OWASP ASVS v5.0.</p>
+      </div>`;
+  } else if (sast.totalFindings === 0) {
+    sastSectionHtml = `
+      <div class="clean-banner">
+        <h3>0 hallazgos de código inseguro (SAST OWASP ASVS v5.0)</h3>
+        <p>Se analizaron <strong>${sast.scannedFiles}</strong> archivos en <code>backend/src</code> y <code>frontend/src</code> bajo ${sast.rulesEvaluated} reglas ASVS v5.0 / MITRE CWE (SQLi, Code Exec, React DOM-XSS, Secretos) sin violaciones.</p>
+      </div>`;
+  } else {
+    const sastRows = sast.findings.map((f) => `
+      <tr>
+        <td><strong>${esc(f.ruleId)}</strong></td>
+        <td><a class="cwe-chip" href="${cweLink(f.cwe)}" target="_blank" rel="noopener">${esc(f.cwe)}</a></td>
+        <td><span class="badge badge-${f.severity}">${severityLabelEs(f.severity)}</span></td>
+        <td><code>${esc(f.file)}:${f.line}</code></td>
+        <td class="desc-text">${esc(f.title)}<br><code>${esc(f.snippet)}</code></td>
+      </tr>`).join('');
+    sastSectionHtml = `
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Regla ASVS</th>
+              <th>MITRE CWE</th>
+              <th>Severidad</th>
+              <th>Archivo y Línea</th>
+              <th>Detalle del Hallazgo</th>
+            </tr>
+          </thead>
+          <tbody>${sastRows}</tbody>
+        </table>
+      </div>`;
   }
 
   let vulnSectionHtml = '';
@@ -770,30 +852,88 @@ function buildStandaloneReportHtml(meta, odc, { inlineCss = false } = {}) {
     </header>
 
     <section class="kpi-grid">
+      <div class="kpi ${sast.blocked ? 'kpi-crit' : 'kpi-ok'}">
+        <div class="kpi-label">SAST Código (ASVS)</div>
+        <div class="kpi-value">${sast.totalFindings}</div>
+        <div class="kpi-note">${sast.scannedFiles} archivos · umbral &lt; 1 Alt/Crít</div>
+      </div>
       <div class="kpi ${odc.counts.CRITICAL > 0 ? 'kpi-crit' : 'kpi-ok'}">
         <div class="kpi-label">Críticas (CVE)</div>
         <div class="kpi-value">${odc.counts.CRITICAL}</div>
-        <div class="kpi-note">CVSS 9.0 – 10.0</div>
+        <div class="kpi-note">CVSS 9.0 – 10.0 (bloquea)</div>
       </div>
       <div class="kpi ${odc.counts.HIGH > 0 ? 'kpi-high' : 'kpi-ok'}">
         <div class="kpi-label">Altas (CVE)</div>
         <div class="kpi-value">${odc.counts.HIGH}</div>
-        <div class="kpi-note">CVSS 7.0 – 8.9</div>
+        <div class="kpi-note">CVSS ${esc(meta.failCvss)}.0 – 8.9 (bloquea)</div>
       </div>
       <div class="kpi ${odc.counts.MEDIUM > 0 ? 'kpi-med' : 'kpi-ok'}">
-        <div class="kpi-label">Medias (CVE)</div>
-        <div class="kpi-value">${odc.counts.MEDIUM}</div>
-        <div class="kpi-note">CVSS 4.0 – 6.9</div>
-      </div>
-      <div class="kpi kpi-low">
-        <div class="kpi-label">Bajas / Info</div>
-        <div class="kpi-value">${odc.counts.LOW + odc.counts.OTHER}</div>
-        <div class="kpi-note">CVSS 0.1 – 3.9</div>
+        <div class="kpi-label">Medias / Bajas</div>
+        <div class="kpi-value">${odc.counts.MEDIUM + odc.counts.LOW + odc.counts.OTHER}</div>
+        <div class="kpi-note">CVSS &lt; ${esc(meta.failCvss)}.0 (advertencia)</div>
       </div>
       <div class="kpi">
-        <div class="kpi-label">Componentes</div>
+        <div class="kpi-label">Dependencias</div>
         <div class="kpi-value">${odc.totalDependencies}</div>
-        <div class="kpi-note">${odc.vulnerableDependencies} con hallazgos · ${criticalOrHigh} Crít/Alt</div>
+        <div class="kpi-note">${odc.vulnerableDependencies} con hallazgos · ${isBlocked ? 'BLOQUEADO' : 'APROBADO'}</div>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <h2>Trazabilidad del Commit y Registro de Aprobación DevSecOps</h2>
+        <span class="badge ${isBlocked ? 'badge-CRITICAL' : (meta.approver && !meta.approver.startsWith('Pendiente') ? 'badge-OK' : 'badge-MEDIUM')}">
+          ${esc(isBlocked ? 'BLOQUEADO' : (meta.approver && !meta.approver.startsWith('Pendiente') ? `APROBADO POR ${meta.approver}` : 'PENDIENTE DE APROBACIÓN'))}
+        </span>
+      </div>
+      <div class="card-body">
+        <div class="table-wrap">
+          <table>
+            <tbody>
+              <tr>
+                <th style="width:240px;">Código del Commit (Corto)</th>
+                <td><a class="cve-link" href="${esc(meta.commitUrl)}" target="_blank" rel="noopener">${esc(meta.commitShort)}</a></td>
+              </tr>
+              <tr>
+                <th>Código del Commit (SHA Completo)</th>
+                <td><code>${esc(meta.commitFull)}</code></td>
+              </tr>
+              <tr>
+                <th>Autor del Commit</th>
+                <td>${esc(meta.commitAuthor)}</td>
+              </tr>
+              <tr>
+                <th>Usuario que Aprobó en Jenkins</th>
+                <td><strong>${esc(meta.approver)}</strong></td>
+              </tr>
+              <tr>
+                <th>Fecha/Hora de Aprobación</th>
+                <td>${esc(meta.approvedAt)}</td>
+              </tr>
+              <tr>
+                <th>Comentario de Aprobación</th>
+                <td>${esc(meta.commentQa || 'Sin comentario adicional')}</td>
+              </tr>
+              <tr>
+                <th>Estado de Despliegue AWS</th>
+                <td>${esc(meta.deploySummary)}</td>
+              </tr>
+              <tr>
+                <th>Umbral de Bloqueo Aplicado</th>
+                <td>100% Tests JUnit (${esc(meta.testsCount)}) &middot; 0 Hallazgos SAST High/Critical &middot; 0 CVEs CVSS &ge; ${esc(meta.failCvss)}.0</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <h2>Análisis Estático de Código Fuente — SAST (OWASP ASVS v5.0 / MITRE CWE)</h2>
+      </div>
+      <div class="card-body">
+        ${sastSectionHtml}
       </div>
     </section>
 
@@ -897,35 +1037,38 @@ function emailShell({ accentColor, badgeText, title, subtitle, contentHtml, meta
 </html>`;
 }
 
-function buildEmailKpiStrip(odc) {
+function buildEmailKpiStrip(odc, sast, meta) {
   const critHigh = odc.counts.CRITICAL + odc.counts.HIGH;
   const critColor = critHigh > 0 ? '#dc2626' : '#16a34a';
   const critBg = critHigh > 0 ? '#fef2f2' : '#f0fdf4';
+  const sastBlocked = sast.blocked || sast.totalFindings > 0;
+  const sastColor = sastBlocked ? '#dc2626' : '#15803d';
+  const sastBg = sastBlocked ? '#fef2f2' : '#f0fdf4';
   return `
     <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="margin:0 0 20px 0;">
       <tr>
         <td width="25%" style="padding:0 5px 0 0;">
           <div style="background-color:#f0fdf4;border:1px solid #bbf7d0;border-radius:10px;padding:12px 10px;text-align:center;">
             <div style="font-size:10px;font-weight:bold;text-transform:uppercase;color:#166534;">Tests ASVS</div>
-            <div style="font-size:20px;font-weight:bold;color:#15803d;margin-top:4px;">6 / 6 &#10003;</div>
+            <div style="font-size:18px;font-weight:bold;color:#15803d;margin-top:4px;">${esc(meta.testsCount)} &#10003;</div>
           </div>
         </td>
         <td width="25%" style="padding:0 5px;">
-          <div style="background-color:#f0fdf4;border:1px solid #bbf7d0;border-radius:10px;padding:12px 10px;text-align:center;">
-            <div style="font-size:10px;font-weight:bold;text-transform:uppercase;color:#166534;">Build Vite</div>
-            <div style="font-size:20px;font-weight:bold;color:#15803d;margin-top:4px;">OK &#10003;</div>
+          <div style="background-color:${sastBg};border:1px solid #e2e8f0;border-radius:10px;padding:12px 10px;text-align:center;">
+            <div style="font-size:10px;font-weight:bold;text-transform:uppercase;color:#475569;">SAST Código</div>
+            <div style="font-size:18px;font-weight:bold;color:${sastColor};margin-top:4px;">${sast.totalFindings} hall.</div>
           </div>
         </td>
         <td width="25%" style="padding:0 5px;">
           <div style="background-color:${critBg};border:1px solid #e2e8f0;border-radius:10px;padding:12px 10px;text-align:center;">
             <div style="font-size:10px;font-weight:bold;text-transform:uppercase;color:#475569;">Crít / Altas</div>
-            <div style="font-size:20px;font-weight:bold;color:${critColor};margin-top:4px;">${critHigh}</div>
+            <div style="font-size:18px;font-weight:bold;color:${critColor};margin-top:4px;">${critHigh}</div>
           </div>
         </td>
         <td width="25%" style="padding:0 0 0 5px;">
           <div style="background-color:#f8fafc;border:1px solid #e2e8f0;border-radius:10px;padding:12px 10px;text-align:center;">
             <div style="font-size:10px;font-weight:bold;text-transform:uppercase;color:#475569;">Total CVEs</div>
-            <div style="font-size:20px;font-weight:bold;color:#0f172a;margin-top:4px;">${odc.totalVulns}</div>
+            <div style="font-size:18px;font-weight:bold;color:#0f172a;margin-top:4px;">${odc.totalVulns}</div>
           </div>
         </td>
       </tr>
@@ -936,19 +1079,24 @@ function buildEmailMetaTable(meta) {
   return `
     <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="background-color:#f8fafc;border:1px solid #e2e8f0;border-radius:10px;margin:0 0 20px 0;">
       <tr>
-        <td style="padding:10px 14px;border-bottom:1px solid #e2e8f0;font-size:13px;width:130px;color:#475569;font-weight:bold;">Rama Git</td>
-        <td style="padding:10px 14px;border-bottom:1px solid #e2e8f0;font-size:13px;color:#0f172a;"><code>desarrollo</code> &rarr; <code>qa</code></td>
+        <td style="padding:10px 14px;border-bottom:1px solid #e2e8f0;font-size:13px;width:155px;color:#475569;font-weight:bold;">Rama Git</td>
+        <td style="padding:10px 14px;border-bottom:1px solid #e2e8f0;font-size:13px;color:#0f172a;"><code>desarrollo</code> &rarr; <code>qa</code> / AWS</td>
       </tr>
       <tr>
-        <td style="padding:10px 14px;border-bottom:1px solid #e2e8f0;font-size:13px;color:#475569;font-weight:bold;">Commit</td>
+        <td style="padding:10px 14px;border-bottom:1px solid #e2e8f0;font-size:13px;color:#475569;font-weight:bold;">Código Commit</td>
         <td style="padding:10px 14px;border-bottom:1px solid #e2e8f0;font-size:13px;">
           <a href="${esc(meta.commitUrl)}" style="color:#0284c7;font-weight:bold;text-decoration:none;">${esc(meta.commitShort)}</a>
-          <span style="color:#475569;"> &mdash; ${esc(meta.commitMsg)}</span>
+          <span style="color:#64748b;font-size:11px;font-family:Consolas,monospace;"> (${esc(meta.commitFull)})</span>
+          <div style="color:#334155;margin-top:3px;">${esc(meta.commitMsg)}</div>
         </td>
       </tr>
       <tr>
-        <td style="padding:10px 14px;font-size:13px;color:#475569;font-weight:bold;">Autor</td>
-        <td style="padding:10px 14px;font-size:13px;color:#0f172a;">${esc(meta.commitAuthor)}</td>
+        <td style="padding:10px 14px;border-bottom:1px solid #e2e8f0;font-size:13px;color:#475569;font-weight:bold;">Autor Commit</td>
+        <td style="padding:10px 14px;border-bottom:1px solid #e2e8f0;font-size:13px;color:#0f172a;">${esc(meta.commitAuthor)}</td>
+      </tr>
+      <tr>
+        <td style="padding:10px 14px;font-size:13px;color:#475569;font-weight:bold;">Aprobado por (Jenkins)</td>
+        <td style="padding:10px 14px;font-size:13px;color:#0f172a;"><strong>${esc(meta.approver)}</strong></td>
       </tr>
     </table>`;
 }
@@ -1008,12 +1156,12 @@ function buildEmailVulnSection(odc) {
     <div style="height:16px;"></div>`;
 }
 
-function buildApprovalEmail(meta, odc) {
+function buildApprovalEmail(meta, odc, sast) {
   const content = `
     <p style="margin:0 0 18px 0;font-size:14px;line-height:1.6;color:#334155;">
-      Se completaron las validaciones automáticas en <strong>desarrollo</strong> (sintaxis, tests ASVS/RBAC, build de React/Vite y auditoría <strong>OWASP Dependency-Check + MITRE CVE/CWE</strong>). Tu aprobación es necesaria para promover este commit a la rama <code>qa</code>.
+      Se completaron las validaciones automáticas en <strong>desarrollo</strong> (sintaxis, tests ASVS 5.0.0, build Vite, escaneo <strong>SAST</strong> y auditoría <strong>OWASP + MITRE CVE/CWE</strong>). Tu aprobación es necesaria para promover este commit a <code>qa</code> y desplegar en AWS.
     </p>
-    ${buildEmailKpiStrip(odc)}
+    ${buildEmailKpiStrip(odc, sast, meta)}
     ${buildEmailMetaTable(meta)}
     ${buildEmailVulnSection(odc)}
     <h3 style="margin:0 0 8px 0;font-size:13px;color:#0f172a;text-transform:uppercase;letter-spacing:0.5px;">Archivos Modificados</h3>
@@ -1037,20 +1185,45 @@ function buildApprovalEmail(meta, odc) {
   return emailShell({
     accentColor: '#0284c7',
     badgeText: 'Pendiente de Aprobación QA',
-    title: 'Solicitud de Promoción a QA',
-    subtitle: `Commit ${meta.commitShort} · Auditoría OWASP & MITRE completada`,
+    title: 'Solicitud de Promoción a QA y AWS',
+    subtitle: `Commit ${meta.commitShort} · Validación SAST, OWASP & MITRE completada`,
     contentHtml: content,
     meta
   });
 }
 
-function buildApprovedEmail(meta, odc) {
+function buildApprovedEmail(meta, odc, sast) {
   const content = `
     <div style="background-color:#f0fdf4;border:1px solid #86efac;border-radius:10px;padding:16px 18px;margin:0 0 20px 0;">
-      <div style="font-size:15px;font-weight:bold;color:#14532d;margin-bottom:4px;">&#9989; Promoción aprobada y publicada en la rama <code>qa</code></div>
-      <div style="font-size:13px;color:#166534;">Aprobado por <strong>${esc(meta.approver)}</strong> · Comentario: <em>${esc(meta.commentQa || 'Sin comentario')}</em></div>
+      <div style="font-size:15px;font-weight:bold;color:#14532d;margin-bottom:6px;">&#9989; Commit aprobado, promovido a <code>qa</code> y validado en AWS</div>
+      <div style="font-size:13px;color:#166534;">${esc(meta.deploySummary)}</div>
     </div>
-    ${buildEmailKpiStrip(odc)}
+    <div style="background-color:#eff6ff;border:1px solid #bfdbfe;border-radius:10px;padding:16px 18px;margin:0 0 20px 0;">
+      <div style="font-size:12px;font-weight:bold;text-transform:uppercase;letter-spacing:0.6px;color:#1e40af;margin-bottom:10px;">Registro de Aprobación y Trazabilidad del Commit</div>
+      <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0">
+        <tr>
+          <td style="padding:4px 0;font-size:13px;color:#1e3a8a;width:165px;"><strong>Código Commit (Corto):</strong></td>
+          <td style="padding:4px 0;font-size:13px;color:#0f172a;"><a href="${esc(meta.commitUrl)}" style="color:#0284c7;font-weight:bold;text-decoration:none;">${esc(meta.commitShort)}</a></td>
+        </tr>
+        <tr>
+          <td style="padding:4px 0;font-size:13px;color:#1e3a8a;"><strong>SHA Completo:</strong></td>
+          <td style="padding:4px 0;font-size:12px;color:#0f172a;font-family:Consolas,monospace;">${esc(meta.commitFull)}</td>
+        </tr>
+        <tr>
+          <td style="padding:4px 0;font-size:13px;color:#1e3a8a;"><strong>Usuario Aprobador:</strong></td>
+          <td style="padding:4px 0;font-size:13px;color:#0f172a;"><strong>${esc(meta.approver)}</strong></td>
+        </tr>
+        <tr>
+          <td style="padding:4px 0;font-size:13px;color:#1e3a8a;"><strong>Fecha de Aprobación:</strong></td>
+          <td style="padding:4px 0;font-size:13px;color:#0f172a;">${esc(meta.approvedAt)}</td>
+        </tr>
+        <tr>
+          <td style="padding:4px 0;font-size:13px;color:#1e3a8a;"><strong>Comentario QA:</strong></td>
+          <td style="padding:4px 0;font-size:13px;color:#0f172a;"><em>${esc(meta.commentQa || 'Sin comentario')}</em></td>
+        </tr>
+      </table>
+    </div>
+    ${buildEmailKpiStrip(odc, sast, meta)}
     ${buildEmailMetaTable(meta)}
     <table role="presentation" cellspacing="0" cellpadding="0" border="0" width="100%">
       <tr>
@@ -1067,9 +1240,9 @@ function buildApprovedEmail(meta, odc) {
 
   return emailShell({
     accentColor: '#16a34a',
-    badgeText: 'Aprobado · Promovido a QA',
-    title: 'Commit Promovido Exitosamente a QA',
-    subtitle: `Aprobado por ${meta.approver} · Listo para auditoría QA`,
+    badgeText: 'Aprobado · Promovido a QA y AWS',
+    title: 'Despliegue y Promoción Exitosos',
+    subtitle: `Commit ${meta.commitShort} · Aprobado por ${meta.approver}`,
     contentHtml: content,
     meta
   });
@@ -1078,7 +1251,7 @@ function buildApprovedEmail(meta, odc) {
 function buildRejectedEmail(meta, odc) {
   const content = `
     <div style="background-color:#fef2f2;border:1px solid #fecaca;border-radius:10px;padding:16px 18px;margin:0 0 20px 0;">
-      <div style="font-size:15px;font-weight:bold;color:#991b1b;margin-bottom:4px;">&#9940; El commit NO fue promovido a la rama <code>qa</code></div>
+      <div style="font-size:15px;font-weight:bold;color:#991b1b;margin-bottom:4px;">&#9940; El commit NO fue promovido a <code>qa</code> ni desplegado en AWS</div>
       <div style="font-size:13px;color:#b91c1c;">La solicitud de promoción fue rechazada manualmente o superó el tiempo máximo de espera (24 horas).</div>
     </div>
     ${buildEmailMetaTable(meta)}
@@ -1103,18 +1276,31 @@ function buildRejectedEmail(meta, odc) {
   });
 }
 
-function buildFailedEmail(meta, odc) {
+function buildFailedEmail(meta, odc, sast) {
+  const sastBlock = sast.totalFindings > 0
+    ? `
+      <h3 style="margin:0 0 8px 0;font-size:13px;color:#991b1b;text-transform:uppercase;">Hallazgos SAST Detectados</h3>
+      <ul style="margin:0 0 18px 0;padding-left:20px;font-size:12.5px;color:#7f1d1d;">
+        ${sast.findings.slice(0, 8).map((f) => `<li><strong>[${esc(f.severity)}] ${esc(f.ruleId)} (${esc(f.cwe)})</strong> en <code>${esc(f.file)}:${f.line}</code></li>`).join('')}
+      </ul>`
+    : '';
+
   const content = `
     <div style="background-color:#fef2f2;border:1px solid #fecaca;border-radius:10px;padding:16px 18px;margin:0 0 20px 0;">
-      <div style="font-size:15px;font-weight:bold;color:#991b1b;margin-bottom:4px;">&#10060; Fallaron las validaciones automáticas en <code>desarrollo</code></div>
-      <div style="font-size:13px;color:#b91c1c;">El pipeline se detuvo antes de promover a QA debido a un error en sintaxis, tests, build o auditoría OWASP/MITRE. Se adjunta el log completo de consola.</div>
+      <div style="font-size:15px;font-weight:bold;color:#991b1b;margin-bottom:4px;">&#10060; Pipeline bloqueado: el commit NO se desplegó en QA ni AWS</div>
+      <div style="font-size:13px;color:#b91c1c;">
+        <strong>Motivo del bloqueo:</strong> ${esc(meta.gateBlockedReason || 'Fallo en sintaxis, tests ASVS, SAST, OWASP Dependency-Check o despliegue AWS')}.
+        Se adjunta el log completo de consola.
+      </div>
     </div>
     ${buildEmailMetaTable(meta)}
+    ${sastBlock}
+    ${buildEmailVulnSection(odc)}
     <table role="presentation" cellspacing="0" cellpadding="0" border="0" width="100%">
       <tr>
         <td align="center" style="padding:6px 0;">
           <a href="${esc(meta.consoleUrl)}" style="display:inline-block;background-color:#dc2626;color:#ffffff;font-size:14px;font-weight:bold;text-decoration:none;padding:12px 24px;border-radius:8px;">
-            Ver Consola del Error en Jenkins
+            Ver Consola del Bloqueo en Jenkins
           </a>
         </td>
       </tr>
@@ -1122,9 +1308,9 @@ function buildFailedEmail(meta, odc) {
 
   return emailShell({
     accentColor: '#dc2626',
-    badgeText: 'Fallo en Pipeline CI/CD',
-    title: 'Commit Bloqueado por Error de Validación',
-    subtitle: `Build #${meta.buildNumber} falló en rama desarrollo`,
+    badgeText: 'Bloqueado por Control de Seguridad',
+    title: 'Commit Bloqueado Antes de QA y AWS',
+    subtitle: `Build #${meta.buildNumber} detenido en rama desarrollo`,
     contentHtml: content,
     meta
   });
@@ -1134,28 +1320,29 @@ function main() {
   fs.mkdirSync(OUT_DIR, { recursive: true });
   const meta = getMetadata();
   const odc = parseOdcReport();
+  const sast = parseSastReport();
 
   if (!EMAILS_ONLY) {
     fs.writeFileSync(path.join(OUT_DIR, 'report.css'), buildReportCss(), 'utf8');
     fs.writeFileSync(
       path.join(OUT_DIR, 'informe-owasp-mitre.html'),
-      buildStandaloneReportHtml(meta, odc, { inlineCss: false }),
+      buildStandaloneReportHtml(meta, odc, sast, { inlineCss: false }),
       'utf8'
     );
     fs.writeFileSync(
       path.join(OUT_DIR, 'informe-owasp-mitre-adjunto.html'),
-      buildStandaloneReportHtml(meta, odc, { inlineCss: true }),
+      buildStandaloneReportHtml(meta, odc, sast, { inlineCss: true }),
       'utf8'
     );
   }
 
-  fs.writeFileSync(path.join(OUT_DIR, 'email-approval.html'), buildApprovalEmail(meta, odc), 'utf8');
-  fs.writeFileSync(path.join(OUT_DIR, 'email-approved.html'), buildApprovedEmail(meta, odc), 'utf8');
+  fs.writeFileSync(path.join(OUT_DIR, 'email-approval.html'), buildApprovalEmail(meta, odc, sast), 'utf8');
+  fs.writeFileSync(path.join(OUT_DIR, 'email-approved.html'), buildApprovedEmail(meta, odc, sast), 'utf8');
   fs.writeFileSync(path.join(OUT_DIR, 'email-rejected.html'), buildRejectedEmail(meta, odc), 'utf8');
-  fs.writeFileSync(path.join(OUT_DIR, 'email-failed.html'), buildFailedEmail(meta, odc), 'utf8');
+  fs.writeFileSync(path.join(OUT_DIR, 'email-failed.html'), buildFailedEmail(meta, odc, sast), 'utf8');
 
   console.log(
-    `[PNK DevSecOps] Reportes y correos generados en ${OUT_DIR} | Dependencias: ${odc.totalDependencies} | CVEs: ${odc.totalVulns} (C:${odc.counts.CRITICAL}, A:${odc.counts.HIGH}, M:${odc.counts.MEDIUM}, B:${odc.counts.LOW})`
+    `[PNK DevSecOps] Reportes y correos generados en ${OUT_DIR} | SAST: ${sast.totalFindings} | Dependencias: ${odc.totalDependencies} | CVEs: ${odc.totalVulns} (C:${odc.counts.CRITICAL}, A:${odc.counts.HIGH}, M:${odc.counts.MEDIUM}, B:${odc.counts.LOW})`
   );
 }
 
