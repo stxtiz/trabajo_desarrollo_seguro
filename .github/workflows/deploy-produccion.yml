@@ -8,6 +8,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
@@ -57,6 +58,68 @@ jobs:
     runs-on: ubuntu-latest
     environment: produccion
     steps:
+      - name: Checkout rama produccion
+        uses: actions/checkout@v5
+        with:
+          ref: produccion
+
+      - name: Resolver Trazabilidad de Commit y Aprobadores (GitHub Environments)
+        id: trace
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT || secrets.PAT_TOKEN || secrets.GITHUB_TOKEN }}
+          DEFAULT_ACTOR: ${{ github.triggering_actor || github.actor }}
+        run: |
+          COMMIT_SHA="$(git rev-parse HEAD)"
+          COMMIT_SHORT="$(git rev-parse --short HEAD)"
+          COMMIT_MSG="$(git log -1 --pretty=%s)"
+          COMMIT_BODY="$(git log -1 --pretty=%B)"
+          COMMIT_AUTHOR="$(git log -1 --pretty='%an <%ae>')"
+
+          PREV_APPROVERS="$(printf '%s' "$COMMIT_BODY" | node -e '
+            const fs = require("fs");
+            const msg = fs.readFileSync(0, "utf8");
+            const m = msg.match(/aprobado por\s+([^\n]+)/i);
+            console.log(m ? m[1].trim() : "Ver historial de QA/Jenkins");
+          ')"
+
+          APPROVALS_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/approvals" 2>/dev/null || echo '[]')"
+          PARSED_GH="$(printf '%s' "$APPROVALS_JSON" | node -e '
+            const fs = require("fs");
+            const raw = fs.readFileSync(0, "utf8");
+            const fallbackActor = process.env.DEFAULT_ACTOR || "github-actions";
+            let approver = `${fallbackActor} (ejecución sin revisor adicional)`;
+            let note = "Sin comentario adicional";
+            try {
+              const list = JSON.parse(raw);
+              if (Array.isArray(list) && list.length > 0) {
+                const approved = list.filter((a) => String(a.state || "").toLowerCase() === "approved");
+                const items = approved.length > 0 ? approved : list;
+                const names = items.map((a) => a.user?.login).filter(Boolean);
+                if (names.length > 0) {
+                  approver = Array.from(new Set(names)).join(", ");
+                }
+                const comments = items.map((a) => a.comment).filter(Boolean);
+                if (comments.length > 0) {
+                  note = comments.join(" | ");
+                }
+              }
+            } catch {}
+            console.log(JSON.stringify({ approver, note }));
+          ')"
+
+          GITHUB_APPROVER="$(printf '%s' "$PARSED_GH" | node -e 'const fs=require("fs"); console.log(JSON.parse(fs.readFileSync(0,"utf8")).approver)')"
+          GITHUB_APPROVAL_NOTE="$(printf '%s' "$PARSED_GH" | node -e 'const fs=require("fs"); console.log(JSON.parse(fs.readFileSync(0,"utf8")).note)')"
+
+          {
+            echo "commit_sha=$COMMIT_SHA"
+            echo "commit_short=$COMMIT_SHORT"
+            echo "commit_msg=$COMMIT_MSG"
+            echo "commit_author=$COMMIT_AUTHOR"
+            echo "prev_approvers=$PREV_APPROVERS"
+            echo "github_approver=$GITHUB_APPROVER"
+            echo "github_note=$GITHUB_APPROVAL_NOTE"
+          } >> "$GITHUB_OUTPUT"
+
       - name: Verificar credenciales SSH de AWS EC2
         id: check_aws
         env:
@@ -85,11 +148,37 @@ jobs:
               cd /opt/carta-digital/trabajo_desarrollo_seguro
               if [ -f /opt/carta-digital/.env ] && [ ! -f .env ]; then
                 cp /opt/carta-digital/.env .env
+                chmod 600 .env
               fi
             else
               cd /opt/carta-digital
             fi
             git fetch origin produccion
             git reset --hard origin/produccion
+            SHORT_VER="$(git rev-parse --short HEAD)"
+            if [ -f .env ]; then
+              grep -v '^APP_VERSION=' .env > .env.tmp || true
+              printf 'APP_VERSION=%s\n' "$SHORT_VER" >> .env.tmp
+              chmod 600 .env.tmp
+              mv .env.tmp .env
+            fi
             docker compose -f docker-compose.rds.yml up -d --build --remove-orphans
             docker image prune -f
+
+      - name: Publicar Informe Automatizado de Despliegue en GitHub Summary
+        if: always()
+        run: |
+          {
+            echo "# Informe Automatizado de Despliegue — Producción"
+            echo ""
+            echo "| Campo | Detalle |"
+            echo "| :--- | :--- |"
+            echo "| **Código del Commit (Corto)** | [\`${{ steps.trace.outputs.commit_short }}\`](https://github.com/${{ github.repository }}/commit/${{ steps.trace.outputs.commit_sha }}) |"
+            echo "| **Código del Commit (SHA Completo)** | \`${{ steps.trace.outputs.commit_sha }}\` |"
+            echo "| **Autor del Commit** | ${{ steps.trace.outputs.commit_author }} |"
+            echo "| **Mensaje** | ${{ steps.trace.outputs.commit_msg }} |"
+            echo "| **Aprobado en GitHub Environments por** | **${{ steps.trace.outputs.github_approver }}** |"
+            echo "| **Aprobadores Previos (Jenkins / QA)** | ${{ steps.trace.outputs.prev_approvers }} |"
+            echo "| **Comentario de Aprobación** | ${{ steps.trace.outputs.github_note }} |"
+            echo "| **Despliegue SSH EC2** | $([ "${{ steps.check_aws.outputs.configured }}" = "true" ] && echo "Ejecutado (${{ job.status }})" || echo "Omitido (AWS_EC2_HOST / AWS_EC2_SSH_KEY no configurados; usar scripts/deploy.sh en Jenkins)") |"
+          } >> "$GITHUB_STEP_SUMMARY"

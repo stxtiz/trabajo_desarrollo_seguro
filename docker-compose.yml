@@ -46,6 +46,7 @@ services:
       PASSWORD_PEPPER: ${PASSWORD_PEPPER}
       CORS_ORIGIN: ${CORS_ORIGIN:-*}
       ENFORCE_HTTPS: ${ENFORCE_HTTPS:-1}
+      APP_VERSION: ${APP_VERSION:-3.0.0}
     depends_on:
       db:
         condition: service_healthy

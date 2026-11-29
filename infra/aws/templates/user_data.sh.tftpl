@@ -78,6 +78,8 @@ else
   git reset --hard "origin/${git_branch}"
 fi
 
+CURRENT_SHA="$(git -C "$APP_DIR" rev-parse --short HEAD 2>/dev/null || echo '3.0.0')"
+
 CREATE_RDS="${create_rds}"
 
 if [ "$CREATE_RDS" = "true" ]; then
@@ -100,6 +102,7 @@ CORS_ORIGIN=${cors_origin}
 ENFORCE_HTTPS=1
 ENVEOF
 
+  echo "APP_VERSION=$CURRENT_SHA" >> "$APP_DIR/.env"
   chmod 600 "$APP_DIR/.env"
   chown -R ubuntu:ubuntu "$APP_DIR"
 
@@ -172,6 +175,8 @@ CORS_ORIGIN=${cors_origin}
 ENFORCE_HTTPS=1
 ENVEOF
 
+  echo "APP_VERSION=$CURRENT_SHA" >> "$APP_DIR/.env"
+
   cat <<'COMPOSEEOF' > "$APP_DIR/docker-compose.localdb.yml"
 services:
   db-prod:
@@ -213,6 +218,7 @@ services:
       SESSION_ABSOLUTE_TIMEOUT_SEC: $${SESSION_ABSOLUTE_TIMEOUT_SEC:-14400}
       CORS_ORIGIN: $${CORS_ORIGIN}
       ENFORCE_HTTPS: $${ENFORCE_HTTPS:-1}
+      APP_VERSION: $${APP_VERSION:-3.0.0}
     depends_on:
       db-prod:
         condition: service_healthy

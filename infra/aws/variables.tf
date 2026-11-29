@@ -63,6 +63,12 @@ variable "db_allocated_storage" {
   default     = 20
 }
 
+variable "db_multi_az" {
+  description = "Habilitar despliegue Multi-AZ para Amazon RDS PostgreSQL en las 2 subredes privadas (alta disponibilidad)"
+  type        = bool
+  default     = true
+}
+
 variable "db_name" {
   description = "Nombre de la base de datos PostgreSQL inicial en RDS"
   type        = string

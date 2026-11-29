@@ -31,7 +31,7 @@ resource "aws_db_instance" "postgres" {
   db_subnet_group_name    = aws_db_subnet_group.postgres[0].name
   vpc_security_group_ids  = [aws_security_group.rds_sg[0].id]
   publicly_accessible     = false
-  multi_az                = false
+  multi_az                = var.db_multi_az
   backup_retention_period = 1
   skip_final_snapshot     = true
   deletion_protection     = false
