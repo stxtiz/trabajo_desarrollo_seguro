@@ -5,13 +5,16 @@
 // Credenciales requeridas en Jenkins (Manage Jenkins -> Credentials):
 //   1. github-pat-pnk  (Username with password) -> Usuario GitHub + PAT (Contents R/W)
 //   2. nvd-api-key     (Secret text) -> API Key gratuita de NVD
+//   3. aws-ec2-ssh-key (SSH Username with private key o Secret file .pem) -> Acceso SSH a EC2 destino (SIN AWS CLI en Jenkins)
 //
 // Herramienta requerida (Manage Jenkins -> Tools -> Dependency-Check):
 //   - Name: OWASP-DC (Install automatically from github.com)
 //
 // Variables globales opcionales (Manage Jenkins -> System -> Global properties):
 //   - QA_APPROVER_EMAIL -> Correo destinatario de aprobaciones
+//   - DEPLOY_HOSTS      -> IP(s) de las EC2 destino separadas por coma (ej. 3.80.10.20,54.120.30.40)
 //   - PUBLIC_APP_URL    -> URL HTTPS de Cloudflare (ej. https://carta-digital.basty46.workers.dev)
+//   - ALB_HEALTH_URL    -> URL opcional del ALB (ej. http://pnk-carta-digital-alb-xxx.us-east-1.elb.amazonaws.com)
 //
 // Umbral de bloqueo automático (Quality Gate):
 //   1. Tests ASVS 5.0.0 JUnit: 0 fallos permitidos
@@ -34,7 +37,12 @@ pipeline {
         booleanParam(
             name: 'EJECUTAR_DESPLIEGUE_AWS',
             defaultValue: true,
-            description: 'Invocar scripts/deploy.sh <ambiente> <version> para desplegar y verificar en AWS tras aprobar'
+            description: 'Invocar scripts/deploy.sh <ambiente> <version> por SSH (sin AWS CLI) tras aprobar'
+        )
+        string(
+            name: 'DEPLOY_HOSTS',
+            defaultValue: '',
+            description: 'IP(s) de las EC2 destino separadas por coma (opcional si ya existe DEPLOY_HOSTS en Global Properties)'
         )
         string(
             name: 'PUBLIC_APP_URL',
@@ -350,26 +358,51 @@ pipeline {
             }
         }
 
-        stage('7. Despliegue en AWS y Verificación de Versión') {
+        stage('7. Despliegue Remoto por SSH y Verificación de Versión') {
             when {
                 expression { return params.EJECUTAR_DESPLIEGUE_AWS == true }
             }
             steps {
                 script {
+                    def targetHosts     = (params.DEPLOY_HOSTS ?: env.DEPLOY_HOSTS ?: '').trim()
                     def targetPublicUrl = (params.PUBLIC_APP_URL ?: env.PUBLIC_APP_URL ?: '').trim()
+                    def targetAlbUrl    = (env.ALB_HEALTH_URL ?: '').trim()
                     try {
-                        withEnv(["PUBLIC_APP_URL=${targetPublicUrl}"]) {
-                            sh '''
-                                set -e
-                                chmod +x scripts/deploy.sh
-                                ./scripts/deploy.sh qa "${COMMIT_SHORT}"
-                            '''
+                        def runDeployScript = {
+                            withEnv([
+                                "DEPLOY_HOSTS=${targetHosts}",
+                                "PUBLIC_APP_URL=${targetPublicUrl}",
+                                "ALB_HEALTH_URL=${targetAlbUrl}"
+                            ]) {
+                                sh '''
+                                    set -e
+                                    chmod +x scripts/deploy.sh
+                                    ./scripts/deploy.sh qa "${COMMIT_SHORT}"
+                                '''
+                            }
                         }
-                        env.DEPLOY_TARGET_SUMMARY = "Desplegado y verificado en AWS (ALB + ASG Multi-AZ) | Versión=${env.COMMIT_SHORT}" +
+
+                        // Acepta credencial SSH Username with private key o Secret file (.pem), sin requerir AWS CLI
+                        def usedSshCred = false
+                        try {
+                            withCredentials([sshUserPrivateKey(credentialsId: 'aws-ec2-ssh-key', keyFileVariable: 'SSH_KEY_FILE', usernameVariable: 'DEPLOY_USER')]) {
+                                usedSshCred = true
+                                runDeployScript()
+                            }
+                        } catch (hudson.AbortException credErr) {
+                            if (usedSshCred) {
+                                throw credErr
+                            }
+                            withCredentials([file(credentialsId: 'aws-ec2-ssh-key', variable: 'SSH_KEY_FILE')]) {
+                                runDeployScript()
+                            }
+                        }
+
+                        env.DEPLOY_TARGET_SUMMARY = "Desplegado por SSH y verificado | Versión=${env.COMMIT_SHORT}" +
                             (targetPublicUrl ? " | Cloudflare=${targetPublicUrl}" : '')
                     } catch (err) {
-                        env.GATE_BLOCKED_REASON = "Fallo en script scripts/deploy.sh al desplegar/verificar versión ${env.COMMIT_SHORT} en AWS"
-                        env.DEPLOY_TARGET_SUMMARY = "ERROR en despliegue AWS (${env.COMMIT_SHORT})"
+                        env.GATE_BLOCKED_REASON = "Fallo en script scripts/deploy.sh al desplegar/verificar versión ${env.COMMIT_SHORT}"
+                        env.DEPLOY_TARGET_SUMMARY = "ERROR en despliegue (${env.COMMIT_SHORT})"
                         throw err
                     } finally {
                         sh 'node scripts/jenkins/generate-security-report.js'

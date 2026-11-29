@@ -17,6 +17,12 @@
 flowchart TB
     User["Usuario Final (Navegador Web)"] -->|"HTTPS TLS 1.3 (Dominio Cloudflare)"| CF["Cloudflare Edge / Worker<br/>(*.workers.dev o Dominio DNS Proxied)<br/>WAF ASVS 5.0 + Cabeceras HSTS/CSP/DENY<br/>EC2_ORIGIN_URL = http://ALB_DNS"]
 
+    subgraph CI["Servidor CI/CD Independiente (Sin AWS CLI ni credenciales IAM)"]
+        Jenkins["Servidor Jenkins<br/>(SAST + OWASP/MITRE + JUnit)<br/>Invoca ./scripts/deploy.sh vía SSH + curl"]
+        GitHub["GitHub (desarrollo -> qa -> produccion)<br/>Webhook + Environments Approvals"]
+        GitHub <--> Jenkins
+    end
+
     subgraph AWS["AWS Cloud - VPC 10.20.0.0/16 (pnk-carta-digital-vpc) | Región us-east-1"]
         IGW["Internet Gateway (IGW)"]
         CF -->|"HTTP Puerto 80 hacia DNS fijo del ALB"| IGW
@@ -24,7 +30,6 @@ flowchart TB
         subgraph PublicAZ1["Subred Pública AZ-a (10.20.1.0/24)"]
             ALB["Application Load Balancer<br/>(pnk-carta-digital-alb)<br/>Health Check: GET /health"]
             EC2A["EC2 #1 ASG (Ubuntu 24.04)<br/>React 19 Frontend (:80 -> :8080)<br/>Node.js Express API (:3000 interno)"]
-            Jenkins["Servidor Jenkins EC2<br/>(LabInstanceProfile + SAST + OWASP/MITRE)<br/>Invoca ./scripts/deploy.sh"]
         end
 
         subgraph PublicAZ2["Subred Pública AZ-b (10.20.2.0/24)"]
@@ -34,8 +39,8 @@ flowchart TB
         IGW --> ALB
         ALB -->|"Balanceo HTTP :80"| EC2A
         ALB -->|"Balanceo HTTP :80"| EC2B
-        Jenkins -.->|"SSM / SSH rolling deploy<br/>+ Verificación /api/health"| EC2A
-        Jenkins -.->|"SSM / SSH rolling deploy<br/>+ Verificación /api/health"| EC2B
+        Jenkins -.->|"SSH ED25519 (rolling deploy)<br/>+ Verificación HTTPS /api/health"| EC2A
+        Jenkins -.->|"SSH ED25519 (rolling deploy)<br/>+ Verificación HTTPS /api/health"| EC2B
 
         subgraph PrivateSubnets["Subredes Privadas Aisladas en 2 AZs (10.20.11.0/24 y 10.20.12.0/24)"]
             RDSPrimary[("Amazon RDS PostgreSQL 16 (Primario AZ-a)<br/>publicly_accessible = false<br/>SG rds_sg: TCP 5432 SOLO desde ec2_sg")]
@@ -46,8 +51,6 @@ flowchart TB
         EC2A -->|"TCP 5432 + TLS verify-full<br/>(rds-global-bundle.pem)"| RDSPrimary
         EC2B -->|"TCP 5432 + TLS verify-full<br/>(rds-global-bundle.pem)"| RDSPrimary
     end
-
-    GitHub["GitHub (desarrollo -> qa -> produccion)<br/>Webhook + Environments Approvals"] <--> Jenkins
 ```
 
 *(Nota sobre servicios externos: este proyecto **no utiliza Supabase**; toda la persistencia transaccional, sesiones de usuario y registro de auditoría viven directamente en **Amazon RDS PostgreSQL 16 Multi-AZ**.)*
@@ -102,13 +105,13 @@ flowchart TB
 | **6. Promoción a Git `qa`** | Promueve código validado a la rama `qa` manteniendo `qa-ai/` e incluyendo en el mensaje el commit y usuario aprobador. | Dispara QA con IA y auditoría en GitHub Environments. |
 | **7. Despliegue en AWS** | Invoca `./scripts/deploy.sh qa "${COMMIT_SHORT}"` y regenera el informe con estado final. | **Bloquea si falla despliegue o `/api/health` no confirma `version == ${COMMIT_SHORT}`**. |
 
-### 2.2. Credenciales e Identidad en AWS Academy (`LabRole`)
+### 2.2. Credenciales e Identidad (Separación de Ambientes — Principio de Mínimo Privilegio)
 
-- **Identidad de Jenkins en AWS:** La instancia EC2 de Jenkins utiliza el Instance Profile preexistente **`LabInstanceProfile`** (`LabRole`) de AWS Academy Learner Lab, evitando crear usuarios IAM permanentes (`iam:CreateUser` prohibido en Lab) y evitando almacenar `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` en Git o archivos del servidor.
+- **Aislamiento de Jenkins respecto a AWS:** El servidor Jenkins opera **fuera del plano de control de AWS** (sin AWS CLI, sin `AWS_ACCESS_KEY_ID` ni permisos IAM administrativos sobre VPC/RDS/EC2). Su único acceso hacia las instancias de aplicación es **SSH autenticado con llave privada ED25519** almacenada en **Jenkins Credentials (`aws-ec2-ssh-key`)**, inyectada temporalmente en memoria solo durante la etapa de despliegue (`withCredentials`).
 - **Entrega de secretos a Node.js:**
-  - Las credenciales de **PostgreSQL RDS**, `PASSWORD_PEPPER` y configuración de producción se generan en el bootstrap (`infra/aws/templates/user_data.sh.tftpl`) con entropía CSPRNG y se guardan exclusivamente en `/opt/carta-digital/.env` con permisos `chmod 600`.
-  - Jenkins gestiona el PAT de GitHub (`github-pat-pnk`), la API Key de NVD (`nvd-api-key`) y las credenciales SMTP (`smtp-gmail-creds`) en **Jenkins Credentials Store** con enmascaramiento automático en consola (`withCredentials`).
-  - Ninguna credencial ni variable privada viaja en el bundle estático `frontend/dist/` ni en los registros JSON del pipeline (`backend/src/config/logger.js` redacta claves sensibles con `[REDACTED_ASVS5]`).
+  - Las credenciales de **PostgreSQL RDS**, `PASSWORD_PEPPER` y configuración de producción se generan al aprovisionar AWS (`infra/aws/templates/user_data.sh.tftpl`) con entropía CSPRNG y se guardan exclusivamente en `/opt/carta-digital/.env` con permisos `chmod 600`.
+  - Jenkins gestiona el PAT de GitHub (`github-pat-pnk`), la API Key de NVD (`nvd-api-key`), las credenciales SMTP (`smtp-gmail-creds`) y la llave SSH (`aws-ec2-ssh-key`) en **Jenkins Credentials Store** con enmascaramiento automático en consola.
+  - Ninguna credencial ni variable privada viaja en Git, en el bundle estático `frontend/dist/` ni en los registros JSON del pipeline (`backend/src/config/logger.js` redacta claves sensibles con `[REDACTED_ASVS5]`).
 
 ---
 
@@ -119,11 +122,11 @@ flowchart TB
 Antes de invocar `scripts/deploy.sh`, deben existir en AWS (`us-east-1`):
 1. VPC con 2 subredes públicas y 2 privadas (`pnk-carta-digital-vpc`).
 2. Application Load Balancer (`pnk-carta-digital-alb`) con Target Group en `/health`.
-3. Auto Scaling Group (`pnk-carta-digital-asg`) con >= 1 instancia EC2 `InService` (con Docker Engine y `/opt/carta-digital/.env`).
+3. Auto Scaling Group (`pnk-carta-digital-asg`) con >= 2 instancias EC2 Ubuntu con Docker y `/opt/carta-digital/.env`.
 4. Amazon RDS PostgreSQL 16 Multi-AZ (`pnk-carta-digital-postgres`) en subredes privadas.
-5. Permisos `LabInstanceProfile` en el nodo Jenkins (para consultar ALB/ASG/RDS y ejecutar AWS SSM, o bien llave `.pem` en `SSH_KEY_FILE` para fallback SSH).
+5. En Jenkins (sin AWS CLI): solo `ssh` y `curl`, credencial `aws-ec2-ssh-key` (`.pem` de despliegue) y variable `DEPLOY_HOSTS` (IPs de las EC2 destino).
 
-*(Si aún no existen, se crean con `./infra/aws/1-desplegar-aws.sh`.)*
+*(Si la infraestructura base aún no existe en AWS, se aprovisiona desde AWS CloudShell o PC con `./infra/aws/1-desplegar-aws.sh`.)*
 
 ### 3.2. Parámetros y Ejemplo de Ejecución (Valores Ficticios)
 
@@ -133,8 +136,10 @@ Antes de invocar `scripts/deploy.sh`, deben existir en AWS (`us-east-1`):
   - `<version>`: código SHA corto de commit o tag válido (`^[a-zA-Z0-9._-]{3,40}$`)
 
 ```bash
-# Ejemplo reproducible con valores ficticios:
-export AWS_REGION="us-east-1"
+# Ejemplo reproducible con valores ficticios (sin AWS CLI):
+export DEPLOY_HOSTS="198.51.100.10,198.51.100.11"
+export DEPLOY_USER="ubuntu"
+export SSH_KEY_FILE="/tmp/pnk-ec2-deploy-key.pem"
 export PUBLIC_APP_URL="https://carta-digital.ejemplo-equipo.workers.dev"
 ./scripts/deploy.sh qa 9f4c2a1
 ```
@@ -152,9 +157,11 @@ curl -sS -H "Cache-Control: no-cache" "https://carta-digital.basty46.workers.dev
 1. Identifica el SHA corto de la última versión estable previa en Git (`git log --oneline -n 5`).
 2. Ejecuta el mismo script indicando el SHA anterior (o relanza el build de Jenkins con esa versión):
    ```bash
-   PUBLIC_APP_URL="https://carta-digital.basty46.workers.dev" ./scripts/deploy.sh produccion 8e3a541
+   DEPLOY_HOSTS="198.51.100.10,198.51.100.11" SSH_KEY_FILE="/tmp/pnk-ec2-deploy-key.pem" \
+     PUBLIC_APP_URL="https://carta-digital.basty46.workers.dev" \
+     ./scripts/deploy.sh produccion 8e3a541
    ```
-3. El script hace `git checkout 8e3a541` sobre cada nodo del ASG manteniendo `.env` y `certs/`, reconstruye los contenedores e inyecta `APP_VERSION=8e3a541`, y valida en `/api/health` que `version` haya vuelto a `8e3a541`.
+3. El script conecta por SSH a cada nodo listado en `DEPLOY_HOSTS`, hace `git checkout 8e3a541` manteniendo `.env` y `certs/`, reconstruye los contenedores e inyecta `APP_VERSION=8e3a541`, y valida vía `curl` en `/api/health` que `version` haya vuelto a `8e3a541` (sin usar AWS CLI).
 
 ---
 
