@@ -1,17 +1,26 @@
 #!/usr/bin/env bash
 # =============================================================================
-# SCRIPT DE DESPLIEGUE VERSIONADO EN AWS (INVOCADO POR JENKINS CI/CD)
+# SCRIPT DE DESPLIEGUE VERSIONADO (INVOCADO POR JENKINS CI/CD — SIN AWS CLI)
 # Proyecto: Carta Digital PNK Security (OWASP ASVS v5.0 Nivel 3)
-# Uso: ./scripts/deploy.sh <ambiente> <version>
-#   <ambiente>: qa | produccion | aws
-#   <version> : SHA corto/completo de Git o etiqueta semántica (ej. a1b2c3d)
+#
+# Diseñado para ejecutarse desde un servidor Jenkins independiente del ecosistema
+# AWS (requiere únicamente 'ssh' y 'curl', sin AWS CLI ni credenciales IAM).
+#
+# Uso:
+#   ./scripts/deploy.sh <ambiente> <version>
+#     <ambiente>: qa | produccion | aws
+#     <version> : SHA corto/completo de Git o etiqueta semántica (ej. 7fb47fc)
+#
+# Variables de entorno requeridas:
+#   DEPLOY_HOSTS    : IP(s) o hostname(s) de las EC2 destino separadas por coma o espacio
+#                     (ej. "3.80.10.20,54.120.30.40" o la Elastic IP del despliegue)
+#   SSH_KEY_FILE    : Ruta al archivo .pem privado (inyectado por Jenkins Credentials)
 #
 # Variables de entorno opcionales:
-#   AWS_REGION       (por defecto: us-east-1)
-#   PROJECT_PREFIX   (por defecto: pnk-carta-digital)
-#   PUBLIC_APP_URL   (ej. https://carta-digital.basty46.workers.dev)
-#   SSH_KEY_FILE     (ruta a .pem para fallback SSH si SSM no está activo)
-#   SKIP_HEALTH_WAIT (solo para pruebas dry-run controladas = false por defecto)
+#   DEPLOY_USER     : Usuario SSH en las EC2 (por defecto: ubuntu)
+#   SSH_PORT        : Puerto SSH (por defecto: 22)
+#   PUBLIC_APP_URL  : URL HTTPS pública en Cloudflare (ej. https://carta-digital.basty46.workers.dev)
+#   ALB_HEALTH_URL  : URL opcional del ALB (ej. http://pnk-carta-digital-alb-xxx.us-east-1.elb.amazonaws.com)
 # =============================================================================
 set -euo pipefail
 
@@ -21,16 +30,28 @@ Uso: ./scripts/deploy.sh <ambiente> <version>
 
 Parámetros obligatorios:
   <ambiente>   Ambiente destino: qa, produccion o aws
-  <version>    Identificador de versión / commit SHA (ej. 8e3a541 o 3.0.1)
+  <version>    Identificador de versión / commit SHA (ej. 7fb47fc o 3.0.1)
 
-Ejemplo reproducible (valores ficticios):
+Variables de entorno requeridas:
+  DEPLOY_HOSTS   IP(s) o DNS de las EC2 destino (separadas por coma o espacio)
+  SSH_KEY_FILE   Ruta a la llave privada SSH (.pem) inyectada por Jenkins Credentials
+
+Variables opcionales:
+  DEPLOY_USER    Usuario SSH (default: ubuntu)
+  SSH_PORT       Puerto SSH (default: 22)
+  PUBLIC_APP_URL URL HTTPS publicada en Cloudflare para comprobar /api/health y versión
+  ALB_HEALTH_URL URL base opcional del Application Load Balancer en AWS
+
+Ejemplo reproducible (valores ficticios, sin AWS CLI):
+  DEPLOY_HOSTS="198.51.100.10,198.51.100.11" \
+  SSH_KEY_FILE="/tmp/pnk-deploy-key.pem" \
   PUBLIC_APP_URL="https://carta-digital.ejemplo.workers.dev" \
     ./scripts/deploy.sh qa 9f4c2a1
 
-Recursos de AWS que deben existir previamente (creados con infra/aws/1-desplegar-aws.sh):
+Recursos de AWS que deben existir previamente (aprovisionados con infra/aws/1-desplegar-aws.sh):
   1. VPC y subredes públicas/privadas en 2 AZs (pnk-carta-digital-vpc)
   2. Application Load Balancer (pnk-carta-digital-alb) y Target Group /health
-  3. Auto Scaling Group (pnk-carta-digital-asg) con >= 1 instancia EC2 InService
+  3. Al menos 2 instancias EC2 Ubuntu con Docker en Auto Scaling Group (2 AZs)
   4. Amazon RDS PostgreSQL 16 Multi-AZ (pnk-carta-digital-postgres) en subredes privadas
 EOF
 }
@@ -62,86 +83,58 @@ if ! [[ "$TARGET_VERSION" =~ ^[a-zA-Z0-9._-]{3,40}$ ]]; then
   exit 2
 fi
 
-AWS_REGION="${AWS_REGION:-us-east-1}"
-PROJECT_PREFIX="${PROJECT_PREFIX:-pnk-carta-digital}"
+DEPLOY_HOSTS="${DEPLOY_HOSTS:-${AWS_EC2_HOST:-}}"
+DEPLOY_USER="${DEPLOY_USER:-ubuntu}"
+SSH_PORT="${SSH_PORT:-22}"
+SSH_KEY_FILE="${SSH_KEY_FILE:-}"
 PUBLIC_APP_URL="${PUBLIC_APP_URL:-}"
-ALB_NAME="${PROJECT_PREFIX}-alb"
-ASG_NAME="${PROJECT_PREFIX}-asg"
-RDS_ID="${PROJECT_PREFIX}-postgres"
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-DEFAULT_PEM="${REPO_ROOT}/infra/aws/pnk-ec2-deploy-key.pem"
-SSH_KEY_FILE="${SSH_KEY_FILE:-$DEFAULT_PEM}"
+ALB_HEALTH_URL="${ALB_HEALTH_URL:-}"
 
 echo "============================================================================="
-echo "  PNK Security - Script de Despliegue AWS (ASVS v5.0 Nivel 3)"
+echo "  PNK Security - Script de Despliegue Remoto SSH (Sin AWS CLI | ASVS v5.0)"
 echo "  Ambiente : ${AMBIENTE}"
 echo "  Versión  : ${TARGET_VERSION}"
-echo "  Región   : ${AWS_REGION}"
 echo "============================================================================="
 
-# 1. Validar herramientas locales e identidad IAM de Jenkins en AWS
-for cmd in aws curl; do
+# 1. Validar herramientas locales (solo ssh y curl, cero dependencias de AWS CLI)
+for cmd in ssh curl; do
   if ! command -v "$cmd" >/dev/null 2>&1; then
-    echo "[ERROR] Herramienta requerida no encontrada en el runner: $cmd" >&2
+    echo "[ERROR] Herramienta requerida no encontrada en Jenkins: $cmd" >&2
     exit 1
   fi
 done
 
-echo "[1/4] Verificando identidad IAM en AWS (LabInstanceProfile / STS)..."
-CALLER_ARN="$(aws sts get-caller-identity --region "$AWS_REGION" --query 'Arn' --output text 2>/dev/null || true)"
-if [ -z "$CALLER_ARN" ] || [ "$CALLER_ARN" = "None" ]; then
-  echo "[ERROR] No hay credenciales IAM activas para AWS en el nodo Jenkins." >&2
-  echo "        Verifica que la EC2 de Jenkins tenga LabInstanceProfile o credenciales STS vigentes." >&2
+if [ -z "$DEPLOY_HOSTS" ]; then
+  echo "[ERROR] No se definió DEPLOY_HOSTS (IP o lista de IPs de las EC2 destino)." >&2
+  echo "        Configura DEPLOY_HOSTS en Jenkins (Global Properties o parámetro del Job)." >&2
   exit 1
 fi
-echo "  Identidad AWS verificada: ${CALLER_ARN}"
 
-# 2. Verificar prerrequisitos obligatorios de infraestructura AWS
-echo "[2/4] Verificando recursos previos de AWS (${ALB_NAME}, ${ASG_NAME}, ${RDS_ID})..."
-
-ALB_DNS="$(aws elbv2 describe-load-balancers \
-  --region "$AWS_REGION" \
-  --names "$ALB_NAME" \
-  --query 'LoadBalancers[0].DNSName' \
-  --output text 2>/dev/null || true)"
-
-if [ -z "$ALB_DNS" ] || [ "$ALB_DNS" = "None" ]; then
-  echo "[ERROR] No existe el Application Load Balancer '${ALB_NAME}' en ${AWS_REGION}." >&2
-  echo "        Ejecuta primero infra/aws/1-desplegar-aws.sh para aprovisionar la infraestructura base." >&2
+if [ -z "$SSH_KEY_FILE" ] || [ ! -f "$SSH_KEY_FILE" ]; then
+  echo "[ERROR] No se encontró la llave privada SSH en SSH_KEY_FILE." >&2
+  echo "        Configura la credencial 'aws-ec2-ssh-key' en Jenkins Credentials." >&2
   exit 1
 fi
-echo "  ALB encontrado      : http://${ALB_DNS}"
 
-INSTANCE_IDS_RAW="$(aws autoscaling describe-auto-scaling-groups \
-  --region "$AWS_REGION" \
-  --auto-scaling-group-names "$ASG_NAME" \
-  --query "AutoScalingGroups[0].Instances[?LifecycleState=='InService'].InstanceId" \
-  --output text 2>/dev/null || true)"
+chmod 600 "$SSH_KEY_FILE" 2>/dev/null || true
 
-read -r -a ASG_INSTANCES <<< "${INSTANCE_IDS_RAW:-}"
-if [ "${#ASG_INSTANCES[@]}" -eq 0 ] || [ "${ASG_INSTANCES[0]}" = "None" ]; then
-  echo "[ERROR] El Auto Scaling Group '${ASG_NAME}' no tiene instancias en estado InService." >&2
+# Normalizar lista de hosts (acepta comas o espacios)
+HOSTS_NORMALIZED="$(printf '%s' "$DEPLOY_HOSTS" | tr ',' ' ')"
+read -r -a TARGET_HOSTS <<< "$HOSTS_NORMALIZED"
+
+if [ "${#TARGET_HOSTS[@]}" -eq 0 ]; then
+  echo "[ERROR] DEPLOY_HOSTS no contiene ningún host válido." >&2
   exit 1
 fi
-echo "  Instancias ASG (${#ASG_INSTANCES[@]}) : ${ASG_INSTANCES[*]}"
 
-RDS_INFO="$(aws rds describe-db-instances \
-  --region "$AWS_REGION" \
-  --db-instance-identifier "$RDS_ID" \
-  --query 'DBInstances[0].[DBInstanceStatus,MultiAZ,PubliclyAccessible]' \
-  --output text 2>/dev/null || true)"
-if [ -n "$RDS_INFO" ] && [ "$RDS_INFO" != "None" ]; then
-  echo "  Estado RDS          : ${RDS_INFO} (Status / MultiAZ / PubliclyAccessible)"
-fi
-
-# Determinar rama objetivo en las EC2 (en producción siempre sincroniza produccion o el commit exacto)
 TARGET_BRANCH="qa"
 if [ "$AMBIENTE" = "produccion" ] || [ "$AMBIENTE" = "aws" ]; then
   TARGET_BRANCH="produccion"
 fi
 
-# Script remoto idempotente ejecutado en cada nodo del ASG (preserva .env y certs RDS)
+echo "[1/3] Destinos configurados (${#TARGET_HOSTS[@]}): ${TARGET_HOSTS[*]} (usuario: ${DEPLOY_USER}, puerto: ${SSH_PORT})"
+
+# Script remoto idempotente ejecutado por SSH en cada EC2 destino (preserva .env y certs RDS)
 read -r -d '' REMOTE_DEPLOY_CMD <<EOF || true
 set -euo pipefail
 APP_DIR="/opt/carta-digital"
@@ -189,113 +182,35 @@ fi
 docker image prune -f >/dev/null 2>&1 || true
 
 for attempt in \$(seq 1 12); do
-  if curl -fsS "http://127.0.0.1/api/health" >/dev/null 2>&1; then
-    echo "Salud local verificada en instancia \$(hostname) (intento \$attempt)."
+  BODY="\$(curl -fsS --max-time 5 -H 'Cache-Control: no-cache' "http://127.0.0.1/api/health" 2>/dev/null || true)"
+  if [ -n "\$BODY" ] && echo "\$BODY" | grep -q '"status":"healthy"' && echo "\$BODY" | grep -q '"version":"${TARGET_VERSION}"'; then
+    echo "Salud local verificada: healthy | version=${TARGET_VERSION} (intento \$attempt)."
     exit 0
   fi
   sleep 5
 done
-echo "[REMOTE ERROR] El servicio local no respondió /api/health tras desplegar." >&2
+echo "[REMOTE ERROR] El servicio local no respondió /api/health con version=${TARGET_VERSION}." >&2
 exit 1
 EOF
 
-deploy_via_ssm() {
-  local instance_id="$1"
-  local ssm_online
-  ssm_online="$(aws ssm describe-instance-information \
-    --region "$AWS_REGION" \
-    --filters "Key=InstanceIds,Values=${instance_id}" \
-    --query 'InstanceInformationList[0].PingStatus' \
-    --output text 2>/dev/null || true)"
-
-  if [ "$ssm_online" != "Online" ]; then
-    return 2
+# 2. Despliegue rolling por SSH (uno a uno para mantener continuidad detrás del balanceador)
+echo "[2/3] Desplegando versión '${TARGET_VERSION}' de forma rolling por SSH..."
+for host in "${TARGET_HOSTS[@]}"; do
+  if ! [[ "$host" =~ ^[a-zA-Z0-9._-]+$ ]]; then
+    echo "[ERROR] Host inválido en DEPLOY_HOSTS: '$host'" >&2
+    exit 2
   fi
-
-  local b64_cmd
-  b64_cmd="$(printf '%s' "$REMOTE_DEPLOY_CMD" | base64 -w 0 2>/dev/null || printf '%s' "$REMOTE_DEPLOY_CMD" | base64 | tr -d '\n')"
-  local cmd_id
-  cmd_id="$(aws ssm send-command \
-    --region "$AWS_REGION" \
-    --instance-ids "$instance_id" \
-    --document-name "AWS-RunShellScript" \
-    --comment "PNK deploy ${AMBIENTE} ${TARGET_VERSION}" \
-    --parameters "commands=[\"echo ${b64_cmd} | base64 -d | bash\"]" \
-    --query 'Command.CommandId' \
-    --output text)"
-
-  for _ in $(seq 1 48); do
-    local status
-    status="$(aws ssm get-command-invocation \
-      --region "$AWS_REGION" \
-      --command-id "$cmd_id" \
-      --instance-id "$instance_id" \
-      --query 'Status' \
-      --output text 2>/dev/null || echo "InProgress")"
-    case "$status" in
-      Success)
-        echo "  [SSM OK] Instancia ${instance_id} actualizada a versión ${TARGET_VERSION}."
-        return 0
-        ;;
-      Failed|Cancelled|TimedOut)
-        echo "  [SSM ERROR] Falló actualización en ${instance_id} (estado: ${status})." >&2
-        aws ssm get-command-invocation \
-          --region "$AWS_REGION" \
-          --command-id "$cmd_id" \
-          --instance-id "$instance_id" \
-          --query 'StandardErrorContent' \
-          --output text >&2 || true
-        return 1
-        ;;
-      *)
-        sleep 5
-        ;;
-    esac
-  done
-  echo "  [SSM ERROR] Timeout esperando respuesta SSM en ${instance_id}." >&2
-  return 1
-}
-
-deploy_via_ssh() {
-  local instance_id="$1"
-  if [ ! -f "$SSH_KEY_FILE" ]; then
-    echo "[ERROR] No existe llave SSH en '$SSH_KEY_FILE' y la instancia ${instance_id} no está Online en SSM." >&2
-    return 1
-  fi
-  chmod 600 "$SSH_KEY_FILE" 2>/dev/null || true
-  local pub_ip
-  pub_ip="$(aws ec2 describe-instances \
-    --region "$AWS_REGION" \
-    --instance-ids "$instance_id" \
-    --query 'Reservations[0].Instances[0].PublicIpAddress' \
-    --output text 2>/dev/null || true)"
-  if [ -z "$pub_ip" ] || [ "$pub_ip" = "None" ]; then
-    echo "[ERROR] La instancia ${instance_id} no tiene IP pública para fallback SSH." >&2
-    return 1
-  fi
-
-  echo "  Desplegando vía SSH (${pub_ip}) en instancia ${instance_id}..."
-  ssh -i "$SSH_KEY_FILE" -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15 \
-    "ubuntu@${pub_ip}" bash -s <<< "$REMOTE_DEPLOY_CMD"
-}
-
-# 3. Despliegue rolling sobre cada instancia activa del Auto Scaling Group
-echo "[3/4] Desplegando versión '${TARGET_VERSION}' de forma rolling en el ASG (${#ASG_INSTANCES[@]} nodos)..."
-for inst_id in "${ASG_INSTANCES[@]}"; do
-  echo "  -> Actualizando instancia ${inst_id}..."
-  set +e
-  deploy_via_ssm "$inst_id"
-  ssm_rc=$?
-  set -e
-  if [ "$ssm_rc" -eq 2 ]; then
-    echo "  Instancia ${inst_id} sin agente SSM Online; usando fallback SSH..."
-    deploy_via_ssh "$inst_id"
-  elif [ "$ssm_rc" -ne 0 ]; then
-    exit "$ssm_rc"
-  fi
+  echo "  -> Actualizando destino ${host}..."
+  ssh -i "$SSH_KEY_FILE" \
+    -p "$SSH_PORT" \
+    -o BatchMode=yes \
+    -o StrictHostKeyChecking=accept-new \
+    -o ConnectTimeout=15 \
+    "${DEPLOY_USER}@${host}" bash -s <<< "$REMOTE_DEPLOY_CMD"
+  echo "  [SSH OK] Destino ${host} actualizado a versión ${TARGET_VERSION}."
 done
 
-# 4. Verificar salud y versión publicada en el Balanceador (ALB) y Cloudflare
+# 3. Verificación post-despliegue de estado y versión publicada (sin caché)
 verify_endpoint() {
   local label="$1"
   local url="$2"
@@ -313,12 +228,21 @@ verify_endpoint() {
   return 1
 }
 
-echo "[4/4] Comprobando estado del servicio y versión desplegada..."
-verify_endpoint "ALB AWS" "http://${ALB_DNS}/api/health"
+echo "[3/3] Comprobando estado del servicio y versión desplegada..."
+VERIFIED_ANY="false"
 
 if [ -n "$PUBLIC_APP_URL" ]; then
-  CLEAN_PUBLIC_URL="${PUBLIC_APP_URL%/}"
-  verify_endpoint "Cloudflare HTTPS" "${CLEAN_PUBLIC_URL}/api/health"
+  verify_endpoint "Cloudflare HTTPS" "${PUBLIC_APP_URL%/}/api/health"
+  VERIFIED_ANY="true"
+fi
+
+if [ -n "$ALB_HEALTH_URL" ]; then
+  verify_endpoint "Balanceador ALB" "${ALB_HEALTH_URL%/}/api/health"
+  VERIFIED_ANY="true"
+fi
+
+if [ "$VERIFIED_ANY" != "true" ]; then
+  verify_endpoint "Destino HTTP directo" "http://${TARGET_HOSTS[0]}/api/health"
 fi
 
 echo "============================================================================="
