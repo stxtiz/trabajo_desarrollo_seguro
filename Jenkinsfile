@@ -333,6 +333,9 @@ pipeline {
                         else
                             echo "La rama qa ya contiene exactamente los últimos cambios de desarrollo."
                         fi
+
+                        # Restaurar el commit auditado de desarrollo para ejecutar scripts/jenkins/
+                        git checkout -f "${COMMIT_FULL}"
                     '''
                 }
                 script {
