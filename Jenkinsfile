@@ -17,8 +17,9 @@ pipeline {
     agent any
 
     options {
-        // Evita acumulación de historial y alertas de disco en AWS EC2
+        // Evita acumulación de historial y conflictos de concurrencia sobre la base H2 de OWASP
         buildDiscarder(logRotator(numToKeepStr: '10'))
+        disableConcurrentBuilds()
         timestamps()
         timeout(time: 24, unit: 'HOURS')
     }
@@ -105,6 +106,8 @@ pipeline {
                         hasNvdKey = false
                     }
 
+                    sh 'mkdir -p odc-reports'
+
                     def baseArgs = """
                         --project "PNK-Carta-Digital"
                         --scan ./backend
@@ -112,23 +115,33 @@ pipeline {
                         --exclude "**/node_modules/**"
                         --exclude "**/dist/**"
                         --data "${dataDir}"
+                        --nvdApiResultsPerPage 500
+                        --nvdApiDelay 1500
+                        --nvdMaxRetryCount 10
+                        --nvdValidForHours 24
                         --format ALL
                         --out ./odc-reports
                     """.replaceAll(/\s+/, ' ').trim()
 
-                    if (hasNvdKey) {
-                        withCredentials([string(credentialsId: 'nvd-api-key', variable: 'NVD_API_KEY')]) {
+                    // Aumenta el Heap JVM de OWASP Dependency-Check para evitar OutOfMemoryError en EC2 t3.small
+                    withEnv([
+                        'JAVA_OPTS=-Xms256m -Xmx1536m',
+                        'DEPENDENCY_CHECK_OPTS=-Xms256m -Xmx1536m'
+                    ]) {
+                        if (hasNvdKey) {
+                            withCredentials([string(credentialsId: 'nvd-api-key', variable: 'NVD_API_KEY')]) {
+                                dependencyCheck(
+                                    odcInstallation: 'OWASP-DC',
+                                    additionalArguments: "${baseArgs} --nvdApiKey ${NVD_API_KEY}"
+                                )
+                            }
+                        } else {
+                            echo "AVISO: No se encontró la credencial 'nvd-api-key'. Ejecutando OWASP Dependency-Check sin API Key."
                             dependencyCheck(
                                 odcInstallation: 'OWASP-DC',
-                                additionalArguments: "${baseArgs} --nvdApiKey ${NVD_API_KEY}"
+                                additionalArguments: baseArgs
                             )
                         }
-                    } else {
-                        echo "AVISO: No se encontró la credencial 'nvd-api-key'. Ejecutando OWASP Dependency-Check sin API Key (puede tardar más la primera vez)."
-                        dependencyCheck(
-                            odcInstallation: 'OWASP-DC',
-                            additionalArguments: baseArgs
-                        )
                     }
 
                     // Publicar gráficas en Jenkins (OWASP Dependency-Check + Warnings Next Generation + HTML)
