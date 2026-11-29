@@ -134,36 +134,24 @@ jobs:
             echo "Aviso: AWS_EC2_HOST o AWS_EC2_SSH_KEY no estan definidos en Secrets. Omitiendo despliegue SSH."
           fi
 
-      - name: Desplegar en AWS EC2 Ubuntu via SSH
+      - name: Desplegar en AWS EC2 Producción via scripts/deploy.sh (SSH + verificación versión)
         if: steps.check_aws.outputs.configured == 'true'
-        uses: appleboy/ssh-action@v1.1.0
-        with:
-          host: ${{ secrets.AWS_EC2_HOST }}
-          username: ${{ secrets.AWS_EC2_USER || 'ubuntu' }}
-          key: ${{ secrets.AWS_EC2_SSH_KEY }}
-          port: 22
-          script: |
-            set -e
-            if [ -d /opt/carta-digital/trabajo_desarrollo_seguro/.git ]; then
-              cd /opt/carta-digital/trabajo_desarrollo_seguro
-              if [ -f /opt/carta-digital/.env ] && [ ! -f .env ]; then
-                cp /opt/carta-digital/.env .env
-                chmod 600 .env
-              fi
-            else
-              cd /opt/carta-digital
-            fi
-            git fetch origin produccion
-            git reset --hard origin/produccion
-            SHORT_VER="$(git rev-parse --short HEAD)"
-            if [ -f .env ]; then
-              grep -v '^APP_VERSION=' .env > .env.tmp || true
-              printf 'APP_VERSION=%s\n' "$SHORT_VER" >> .env.tmp
-              chmod 600 .env.tmp
-              mv .env.tmp .env
-            fi
-            docker compose -f docker-compose.rds.yml up -d --build --remove-orphans
-            docker image prune -f
+        env:
+          DEPLOY_HOSTS: ${{ secrets.AWS_EC2_HOST }}
+          DEPLOY_USER: ${{ secrets.AWS_EC2_USER || 'ubuntu' }}
+          SSH_PRIVATE_KEY: ${{ secrets.AWS_EC2_SSH_KEY }}
+          PUBLIC_APP_URL: ${{ vars.PUBLIC_APP_URL || secrets.PUBLIC_APP_URL || 'https://carta-digital.basty46.workers.dev' }}
+          ALB_HEALTH_URL: ${{ vars.ALB_HEALTH_URL || secrets.ALB_HEALTH_URL || '' }}
+          TARGET_VERSION: ${{ steps.trace.outputs.commit_short }}
+        run: |
+          set -euo pipefail
+          SSH_KEY_FILE="$(mktemp)"
+          trap 'rm -f "$SSH_KEY_FILE"' EXIT
+          printf '%s\n' "$SSH_PRIVATE_KEY" > "$SSH_KEY_FILE"
+          chmod 600 "$SSH_KEY_FILE"
+
+          chmod +x scripts/deploy.sh
+          SSH_KEY_FILE="$SSH_KEY_FILE" ./scripts/deploy.sh produccion "$TARGET_VERSION"
 
       - name: Publicar Informe Automatizado de Despliegue en GitHub Summary
         if: always()
@@ -180,5 +168,5 @@ jobs:
             echo "| **Aprobado en GitHub Environments por** | **${{ steps.trace.outputs.github_approver }}** |"
             echo "| **Aprobadores Previos (Jenkins / QA)** | ${{ steps.trace.outputs.prev_approvers }} |"
             echo "| **Comentario de Aprobación** | ${{ steps.trace.outputs.github_note }} |"
-            echo "| **Despliegue SSH EC2** | $([ "${{ steps.check_aws.outputs.configured }}" = "true" ] && echo "Ejecutado (${{ job.status }})" || echo "Omitido (AWS_EC2_HOST / AWS_EC2_SSH_KEY no configurados; usar scripts/deploy.sh en Jenkins)") |"
+            echo "| **Despliegue SSH (`scripts/deploy.sh`)** | $([ "${{ steps.check_aws.outputs.configured }}" = "true" ] && echo "Ejecutado (${{ job.status }}) — Versión \`${{ steps.trace.outputs.commit_short }}\`" || echo "Omitido (faltan secrets AWS_EC2_HOST / AWS_EC2_SSH_KEY)") |"
           } >> "$GITHUB_STEP_SUMMARY"
