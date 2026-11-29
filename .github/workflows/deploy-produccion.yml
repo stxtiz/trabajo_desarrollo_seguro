@@ -168,5 +168,5 @@ jobs:
             echo "| **Aprobado en GitHub Environments por** | **${{ steps.trace.outputs.github_approver }}** |"
             echo "| **Aprobadores Previos (Jenkins / QA)** | ${{ steps.trace.outputs.prev_approvers }} |"
             echo "| **Comentario de Aprobación** | ${{ steps.trace.outputs.github_note }} |"
-            echo "| **Despliegue SSH (`scripts/deploy.sh`)** | $([ "${{ steps.check_aws.outputs.configured }}" = "true" ] && echo "Ejecutado (${{ job.status }}) — Versión \`${{ steps.trace.outputs.commit_short }}\`" || echo "Omitido (faltan secrets AWS_EC2_HOST / AWS_EC2_SSH_KEY)") |"
+            echo "| **Despliegue SSH (\`scripts/deploy.sh\`)** | $([ "${{ steps.check_aws.outputs.configured }}" = "true" ] && echo "Ejecutado (${{ job.status }}) — Versión \`${{ steps.trace.outputs.commit_short }}\`" || echo "Omitido (faltan secrets AWS_EC2_HOST / AWS_EC2_SSH_KEY)") |"
           } >> "$GITHUB_STEP_SUMMARY"
