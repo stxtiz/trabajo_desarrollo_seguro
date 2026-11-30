@@ -177,7 +177,7 @@ export default function CartasTab({ restRef, onNotify, onDataMutated }) {
               </button>
               {editingToken && (
                 <button type="button" className="btn btn-secondary" onClick={resetForm}>
-                  Cancelar Edición
+                  Cancelar Edición peruana
                 </button>
               )}
             </div>
