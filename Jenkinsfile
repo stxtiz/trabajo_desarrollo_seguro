@@ -182,12 +182,11 @@ pipeline {
                             'DEPENDENCY_CHECK_OPTS=-Xms256m -Xmx1536m'
                         ]) {
                             if (hasNvdKey) {
-                                withCredentials([string(credentialsId: 'nvd-api-key', variable: 'NVD_API_KEY')]) {
-                                    dependencyCheck(
-                                        odcInstallation: 'OWASP-DC',
-                                        additionalArguments: "${baseArgs} --nvdApiKey ${NVD_API_KEY}"
-                                    )
-                                }
+                                dependencyCheck(
+                                    odcInstallation: 'OWASP-DC',
+                                    nvdCredentialsId: 'nvd-api-key',
+                                    additionalArguments: baseArgs
+                                )
                             } else {
                                 echo "AVISO: No se encontró la credencial 'nvd-api-key'. Ejecutando OWASP Dependency-Check sin API Key."
                                 dependencyCheck(
@@ -200,15 +199,6 @@ pipeline {
 
                     // Generar informe ejecutivo OWASP + MITRE + SAST (compatible con CSP de Jenkins) y correos HTML
                     sh 'node scripts/jenkins/generate-security-report.js'
-
-                    publishHTML([
-                        allowMissing: true,
-                        alwaysLinkToLastBuild: true,
-                        keepAll: true,
-                        reportDir: 'odc-reports',
-                        reportFiles: 'informe-owasp-mitre.html',
-                        reportName: 'OWASP-MITRE-Report'
-                    ])
 
                     if (gateFailure != null) {
                         error("Pipeline bloqueado por Quality Gate: ${env.GATE_BLOCKED_REASON}")
@@ -293,14 +283,6 @@ pipeline {
 
                     // Regenerar informe HTML + adjunto + correos con el usuario aprobador y timestamp reales
                     sh 'node scripts/jenkins/generate-security-report.js'
-                    publishHTML([
-                        allowMissing: true,
-                        alwaysLinkToLastBuild: true,
-                        keepAll: true,
-                        reportDir: 'odc-reports',
-                        reportFiles: 'informe-owasp-mitre.html',
-                        reportName: 'OWASP-MITRE-Report'
-                    ])
                 }
             }
         }
@@ -341,6 +323,15 @@ pipeline {
                 script {
                     env.DEPLOY_TARGET_SUMMARY = "Promovido a rama qa (Commit ${env.COMMIT_SHORT}) -> GitHub Actions QA IA -> Producción (scripts/deploy.sh)"
                     sh 'node scripts/jenkins/generate-security-report.js'
+                }
+            }
+        }
+    }
+
+    post {
+        always {
+            script {
+                if (fileExists('odc-reports/informe-owasp-mitre.html')) {
                     publishHTML([
                         allowMissing: true,
                         alwaysLinkToLastBuild: true,
@@ -352,9 +343,6 @@ pipeline {
                 }
             }
         }
-    }
-
-    post {
         success {
             script {
                 def bodyHtml = fileExists('odc-reports/email-approved.html')
