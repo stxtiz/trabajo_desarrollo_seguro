@@ -114,7 +114,7 @@ export default function AdminPage() {
                 <div>
                   <h1 className="h3 mb-1">Panel de Administración</h1>
                   <small className="text-muted">
-                    Gestión centralizada de restaurantes, cartas, categorías, productos peruanos y usuarios pnks
+                    Gestión centralizada de restaurantes, cartas, categorías, productos y usuarios
                   </small>
                 </div>
                 <div className="form-inline mt-2 mt-md-0">
