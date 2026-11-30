@@ -78,7 +78,7 @@ export default function ComentariosTab({ restRef, onNotify, onDataMutated }) {
     <div>
       {editingToken && (
         <div className="card mb-4">
-          <div className="card-header font-weight-bold">Moderar / Editar Comentario</div>
+          <div className="card-header font-weight-bold">Moderar / Editar Comentario peruano </div>
           <div className="card-body">
             <form onSubmit={handleSave}>
               <div className="form-group">
